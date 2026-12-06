@@ -1,0 +1,113 @@
+# Podcast Editor
+
+You edit the episode by editing its words. Cross out a sentence in the
+transcript and it disappears from the audio.
+
+**Your original recording is never changed.** Not by anything in here. You
+cannot break it, so try things.
+
+---
+
+## Getting in
+
+Open the link. Type the passphrase. That's it — no account, nothing to
+install, and it works on a laptop, an iPad or a phone.
+
+It remembers you for a month, so most days you just open the link.
+
+---
+
+## Opening an episode
+
+Drag the audio file onto the page, or click **Choose a file…**.
+
+Sending it takes a minute or so for an hour-long show, and you'll see how
+far along it is. Then it writes out every word, which takes a few more
+minutes and tells you how much longer it has to go.
+
+You can close the tab and come back — it keeps going without you.
+**This happens once per episode.** Opening the same one again is instant.
+
+---
+
+## Editing
+
+**To cut something:** select the words, the way you'd select text anywhere,
+and press Delete. They turn grey and strike through. The audio is now
+shorter.
+
+**To change your mind:** click the greyed-out words and choose **Keep**. Or
+press ⌘Z to undo, as many times as you like.
+
+**To hear it:** press the play button, or the space bar. Playing skips
+straight over anything you've cut, so you hear the edited version.
+
+**Put everything back** undoes every cut at once, if it gets away from you.
+
+---
+
+## Who is talking
+
+Each paragraph is labelled **Speaker 1**, **Speaker 2**, and so on —
+numbered by who talks most, not who talks first.
+
+Click a label to put a real name in. It renames every paragraph by that
+person at once.
+
+Sometimes a name is attached to the wrong paragraph, usually around the
+moment one person stops and another starts. It's cosmetic — the labels never
+affect where a cut lands.
+
+---
+
+## Getting the AI to suggest cuts
+
+Type what you want in your own words — "cut the false starts and anywhere I
+repeat myself, leave the jokes" — and press **Find cuts for me**.
+
+It comes back with suggestions, each one greyed out in the transcript.
+**Nothing is final.** Read them, keep the ones you like, put back the ones
+you don't.
+
+This is the one part that costs money, about 11¢ an episode.
+
+---
+
+## Saving the finished episode
+
+Press **Save edited file…**, then **Download it**. The file lands in your
+Downloads folder, named after the episode, ready to upload wherever the
+podcast goes.
+
+---
+
+## Things that are normal, not bugs
+
+**A word is spelled oddly**, especially a Hebrew word or a name. The
+transcript is a map to the audio, not a script — a misspelled word still
+plays correctly and still cuts correctly.
+
+**Sending the file takes a minute.** It's being uploaded. The bar moves.
+
+**A paragraph starts one sentence early.** See "Who is talking". It never
+affects where a cut actually lands.
+
+---
+
+## If something looks wrong
+
+**It asks for the passphrase again.** Normal after a month, or on a new
+device. Type it in again.
+
+**The page won't load at all.** Check the internet connection first. If
+that's fine, let me know — that one's mine to fix.
+
+**A file won't go in.** It takes mp3, m4a, wav, aac, flac, ogg, aiff, and
+the mp4 and mov that video recordings come as. Anything else, convert it
+first.
+
+**On a shared or borrowed computer**, open Settings and press **Sign out**
+when you're done.
+
+**Anything else:** nothing you do in here can hurt the original recording.
+Close it, open it again, and your cuts will still be there.

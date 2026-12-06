@@ -599,7 +599,7 @@ def create_app(
     # -- environment -----------------------------------------------------
 
     @app.get("/api/health")
-    def health() -> dict:
+    def health(request: Request) -> dict:
         s = settings()
         # Not shutil.which: a bundled ffmpeg is not on PATH and counts.
         try:
@@ -608,6 +608,10 @@ def create_app(
             ff = None
         return {
             "version": __version__,
+            # The page needs this for the handful of places where a tab in a
+            # browser and the Mac window should not say the same thing.
+            "hosted": hosted,
+            "signed_in": signed_in(request),
             "projects_root": str(store.root),
             "ffmpeg": bool(ff),
             # So the file picker cannot drift from what import actually takes.
@@ -753,10 +757,28 @@ def create_app(
         return ranged_file(session.project.original_path, request)
 
     @app.get("/api/projects/{name}/exports/{filename}")
-    def get_export(name: str, filename: str, request: Request) -> Response:
+    def get_export(
+        name: str, filename: str, request: Request, download: int = 0
+    ) -> Response:
+        """The finished episode. `?download=1` saves it instead of playing it.
+
+        Without the header a browser recognises an mp3 and plays it in a tab,
+        which is the wrong end of the job: the point of pressing Save is to
+        end up with a file. The Mac app shows it in the Finder instead and
+        never asks for this.
+        """
         session = store.session(name)
-        path = session.project.exports_dir / Path(filename).name
-        return ranged_file(path, request)
+        safe = Path(filename).name
+        path = session.project.exports_dir / safe
+        response = ranged_file(path, request)
+        if download:
+            # The episode's own name, not "original.mp3" or a job id -- he
+            # is about to upload this to a podcast host.
+            stem = safe_name(name) or "episode"
+            response.headers["Content-Disposition"] = (
+                f'attachment; filename="{stem}{Path(safe).suffix}"'
+            )
+        return response
 
     # -- editing ---------------------------------------------------------
 

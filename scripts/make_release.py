@@ -29,6 +29,7 @@ CONTENTS = [
     "Install Podcast Editor.command",
     "install.sh",
     "GUIDE.md",
+    "GUIDE-WEB.md",
     "README.md",
     "pyproject.toml",
     "requirements.lock",

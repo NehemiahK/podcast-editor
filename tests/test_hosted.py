@@ -10,6 +10,7 @@ default rather than open by default.
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -40,9 +41,9 @@ def hosted(tmp_path, monkeypatch, stored):
     monkeypatch.setenv("PODCUT_UPDATE_ENABLED", "0")
     # The test client speaks http, and a Secure cookie would never come back.
     monkeypatch.setenv("PODCUT_INSECURE_COOKIES", "1")
-    projects = tmp_path / "projects"
+    projects = tmp_path / "hosted-projects"
     projects.mkdir()
-    credentials = Credentials(store=FileStore(tmp_path / "key"))
+    credentials = Credentials(store=FileStore(tmp_path / "hosted-key"))
     return TestClient(create_app(projects, credentials=credentials))
 
 
@@ -52,9 +53,9 @@ def local(tmp_path, monkeypatch):
     for name in ("PODCUT_HOSTED", "PODCUT_PASSPHRASE_HASH"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PODCUT_UPDATE_ENABLED", "0")
-    projects = tmp_path / "projects"
+    projects = tmp_path / "local-projects"
     projects.mkdir()
-    credentials = Credentials(store=FileStore(tmp_path / "key"))
+    credentials = Credentials(store=FileStore(tmp_path / "local-key"))
     return TestClient(create_app(projects, credentials=credentials))
 
 
@@ -348,3 +349,56 @@ def test_clearing_the_worker_goes_back_to_doing_it_here(no_worker):
     assert transcribe.worker() is not None
     transcribe.set_worker(None)
     assert transcribe.worker() is None
+
+
+# ------------------------------------------------- what the browser needs
+
+
+def test_the_page_is_told_which_kind_of_copy_it_is_talking_to(hosted, local):
+    """A browser tab and the Mac window should not say all the same things."""
+    sign_in(hosted)
+    assert hosted.get("/api/health").json()["hosted"] is True
+    assert local.get("/api/health").json()["hosted"] is False
+
+
+def test_the_finished_episode_can_be_downloaded_rather_than_played(hosted, tmp_path):
+    """Pressing Save has to end in a file on his computer.
+
+    Without the header a browser recognises an mp3 and plays it in a tab,
+    which is the wrong end of the job entirely.
+    """
+    sign_in(hosted)
+    projects = Path(hosted.app.state.store.root)
+    exports = projects / "my-show" / "exports"
+    exports.mkdir(parents=True)
+    (projects / "my-show" / "project.json").write_text("{}")
+    (exports / "episode.mp3").write_bytes(b"ID3fake-audio")
+
+    played = hosted.get("/api/projects/my-show/exports/episode.mp3")
+    assert played.status_code == 200
+    assert "content-disposition" not in played.headers
+
+    saved = hosted.get("/api/projects/my-show/exports/episode.mp3?download=1")
+    assert saved.status_code == 200
+    # Named for the episode, because he is about to upload it somewhere.
+    assert saved.headers["content-disposition"] == 'attachment; filename="my-show.mp3"'
+
+
+def test_a_download_cannot_be_talked_into_leaving_the_exports_folder(hosted):
+    """The filename reaches the filesystem, so it gets the usual treatment."""
+    sign_in(hosted)
+    projects = Path(hosted.app.state.store.root)
+    (projects / "my-show").mkdir(parents=True)
+    (projects / "my-show" / "project.json").write_text("{}")
+    (projects / "secret.txt").write_text("not an export")
+
+    for attempt in ("../secret.txt", "..%2Fsecret.txt", "....//secret.txt"):
+        response = hosted.get(f"/api/projects/my-show/exports/{attempt}?download=1")
+        assert response.status_code in (404, 400), attempt
+        assert b"not an export" not in response.content
+
+
+def test_signing_out_is_reachable_from_the_page(hosted):
+    sign_in(hosted)
+    assert hosted.post("/api/signout").status_code == 200
+    assert hosted.get("/api/health").status_code == 401

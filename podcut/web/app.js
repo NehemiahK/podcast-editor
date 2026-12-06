@@ -20,6 +20,7 @@ const el = {
   keyGet: $("key-get"), models: $("models"),
   prefLoudnorm: $("pref-loudnorm"), prefTrim: $("pref-trim"),
   settingsDone: $("settings-done"),
+  sessionRow: $("session-row"), signout: $("signout"),
   overlay: $("overlay"), ovTitle: $("ov-title"), ovNote: $("ov-note"),
   ovBar: $("ov-bar"), ovRow: $("ov-row"), ovInput: $("ov-input"),
   update: $("update"), updateText: $("update-text"),
@@ -52,6 +53,12 @@ async function api(path, opts = {}) {
   if (!res.ok) throw new Error((data && data.error) || res.statusText);
   return data;
 }
+
+/** The Mac window, as opposed to a browser tab. The two differ in exactly
+    three places -- picking a file, revealing a finished one, and opening the
+    Anthropic console -- so the test lives here rather than being rewritten
+    at each of them. */
+const inApp = () => !!(window.pywebview && window.pywebview.api);
 
 const post = (p, body) => api(p, { method: "POST", body: body ? JSON.stringify(body) : "{}" });
 const put = (p, body) => api(p, { method: "PUT", body: JSON.stringify(body || {}) });
@@ -164,22 +171,67 @@ async function importPath(path) {
   } catch (e) { modalClose(); say(e.message); }
 }
 
-async function uploadFile(file) {
-  modal("Opening the file", file.name);
-  modalProgress(0.2);
-  const fd = new FormData();
-  fd.append("file", file);
-  try {
-    const p = await api("/api/projects/upload", { method: "POST", body: fd });
-    modalClose();
-    await openProject(p.name);
-  } catch (e) { modalClose(); say(e.message); }
+/** Upload with a bar that actually moves.
+
+   fetch() cannot report upload progress -- there is no event for it -- and
+   an hour-long episode is 60-ish MB, which is a minute or more of nothing
+   happening on a home connection. A minute of a frozen bar reads as "it has
+   crashed", so this one case uses XMLHttpRequest, which can. */
+function uploadFile(file) {
+  const mb = (file.size / 1e6).toFixed(0);
+  modal("Sending the episode", `${file.name} — ${mb} MB`);
+  modalProgress(0.02);
+
+  return new Promise((resolve) => {
+    const request = new XMLHttpRequest();
+    request.open("POST", "/api/projects/upload");
+
+    request.upload.onprogress = (event) => {
+      if (!event.lengthComputable) return;
+      const sent = event.loaded / event.total;
+      // Sending is most of the wait but not all of it: the server still has
+      // to read the audio before it answers, so the bar stops at 90% rather
+      // than hitting 100% and then sitting there.
+      modalProgress(0.02 + sent * 0.88,
+        sent < 1 ? `${(event.loaded / 1e6).toFixed(0)} of ${mb} MB`
+                 : "checking the audio\u2026");
+    };
+
+    request.onload = async () => {
+      let body = null;
+      try { body = JSON.parse(request.responseText); } catch { body = null; }
+      if (request.status >= 200 && request.status < 300 && body) {
+        modalProgress(1, "");
+        modalClose();
+        await openProject(body.name);
+      } else if (request.status === 401) {
+        // The session went while he was uploading. Say so rather than
+        // showing him a parse error.
+        modalClose();
+        location.replace("/signin");
+      } else {
+        modalClose();
+        say((body && body.error) || `Upload failed (${request.status}).`);
+      }
+      resolve();
+    };
+    request.onerror = () => {
+      modalClose();
+      say("The upload stopped. Check the connection and try again.");
+      resolve();
+    };
+    request.onabort = () => { modalClose(); resolve(); };
+
+    const fd = new FormData();
+    fd.append("file", file);
+    request.send(fd);
+  });
 }
 
 el.pick.onclick = async () => {
   // In the Mac window, ask the real file picker. In a plain browser there is
   // no path to be had, so fall back to an upload.
-  if (window.pywebview && window.pywebview.api) {
+  if (inApp()) {
     const path = await window.pywebview.api.pick_audio();
     if (path) importPath(path);
     return;
@@ -685,10 +737,19 @@ async function doExport() {
     modal("Saved", `${file} — ${fmt(done.result.seconds)} long.` +
       (done.result.original_unchanged ? " Your original recording is untouched." : ""),
       [
-        { label: "Show the file", onClick: async () => {
-            if (window.pywebview && window.pywebview.api) {
+        { label: inApp() ? "Show the file" : "Download it", onClick: async () => {
+            if (inApp()) {
               await window.pywebview.api.reveal(S.name, file);
-            } else { window.open(where, "_blank"); }
+              return;
+            }
+            // ?download=1 makes the server send it as an attachment, so the
+            // browser saves it instead of playing an mp3 in a new tab.
+            const link = document.createElement("a");
+            link.href = `${where}?download=1`;
+            link.download = file;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
           } },
         { label: "Done", primary: true, onClick: modalClose },
       ]);
@@ -893,8 +954,15 @@ el.keyRemove.onclick = async () => {
 };
 
 el.keyGet.onclick = async () => {
-  if (window.pywebview && window.pywebview.api) await window.pywebview.api.open_console();
+  if (inApp()) await window.pywebview.api.open_console();
   else window.open(CONFIG.console_url, "_blank");
+};
+
+// Only shown where there is a session to end: on his Mac there is none.
+el.signout.onclick = async () => {
+  el.signout.disabled = true;
+  try { await post("/api/signout"); } catch { /* going anyway */ }
+  location.replace("/signin");
 };
 
 el.prefLoudnorm.onchange = () => savePrefs({ loudnorm: el.prefLoudnorm.checked });
@@ -1045,6 +1113,8 @@ el.updateLater.onclick = hideUpdateStrip;
   try {
     const health = await api("/api/health");
     CONFIG = { ...health };
+    el.sessionRow.classList.toggle("hidden", !health.hosted);
+    document.body.classList.toggle("hosted", !!health.hosted);
     if (!health.ffmpeg) {
       say("ffmpeg is not installed, so audio cannot be read. See the README.");
     }

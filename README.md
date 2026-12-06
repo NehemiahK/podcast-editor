@@ -120,6 +120,9 @@ setup. Everything below is for working on the code.
 **[GUIDE.md](GUIDE.md) is the page to hand to whoever actually uses it** — how
 to open an episode, cut, name the voices, save, and what is normal rather than
 broken. No jargon, nothing about Python.
+[GUIDE-WEB.md](GUIDE-WEB.md) is the same thing for the hosted version
+(section 8c): no install, a passphrase instead, and the finished episode
+arrives as a download rather than in the Finder.
 
 ### For development
 
