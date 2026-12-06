@@ -73,6 +73,19 @@ SUGGESTED_WORDS = 6
 MINIMUM_LENGTH = 12
 
 
+def modal_command() -> str:
+    """How to invoke modal *here*, so the printed line can be pasted as-is.
+
+    `pip install modal` into a venv does not put `modal` on the PATH, and
+    modal itself warns about this -- so printing a bare `modal` handed
+    somebody a command that fails with "command not found" at the one step
+    where they are copying a 60-character hash and least able to tell a typo
+    from a real error.
+    """
+    local = Path(__file__).resolve().parent.parent / ".venv" / "bin" / "modal"
+    return str(local) if local.exists() else "modal"
+
+
 def suggest() -> str:
     # Without replacement: a repeated word costs entropy and, on the one line
     # someone is most likely to copy, reads as a bug.
@@ -114,7 +127,7 @@ def main() -> int:
     print(f"PODCUT_PASSPHRASE_HASH={stored}")
     print()
     print("For Modal:\n")
-    print(f"  modal secret create podcast-editor \\\n"
+    print(f"  {modal_command()} secret create podcast-editor \\\n"
           f"    PODCUT_PASSPHRASE_HASH='{stored}'")
     print()
     print("Keep the passphrase itself in a password manager. It is not")

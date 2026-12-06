@@ -62,3 +62,24 @@ def test_every_word_survives_being_typed_by_hand(script):
 
 def test_the_floor_for_a_hand_written_passphrase_is_not_trivial(script):
     assert script.MINIMUM_LENGTH >= 12
+
+
+def test_the_printed_modal_command_is_one_that_actually_runs(script, tmp_path):
+    """`pip install modal` in a venv leaves no `modal` on the PATH.
+
+    Printing a bare `modal` meant the one copy-pasteable line in the setup
+    failed with "command not found" at the step where someone is handling a
+    60-character hash and least able to tell a typo from a real error.
+    """
+    command = script.modal_command()
+    if command != "modal":
+        assert Path(command).exists(), command
+        assert Path(command).name == "modal"
+
+
+def test_it_falls_back_to_bare_modal_when_there_is_no_venv(script, monkeypatch):
+    """Someone with modal installed globally still gets a usable line."""
+    monkeypatch.setattr(
+        script, "__file__", str(Path("/nonexistent/scripts/set_passphrase.py"))
+    )
+    assert script.modal_command() == "modal"
