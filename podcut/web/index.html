@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Podcast Editor</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+
+<div id="banner"></div>
+
+<!-- A newer version is available. Quiet, dismissible, and never in the way
+     of the episode: it sits above everything and does nothing until clicked. -->
+<div id="update" class="hidden">
+  <span id="update-text"></span>
+  <button id="update-go" class="primary">Update</button>
+  <button id="update-later" class="plain">Later</button>
+</div>
+
+<!-- ============ home ============ -->
+<section id="home">
+  <div class="inner">
+    <button id="gear-home" class="plain" style="float:right">&#9881; Settings</button>
+    <h1>Podcast Editor</h1>
+    <p class="sub">Edit the episode by editing its words. The recording itself is never changed.</p>
+
+    <div id="drop">
+      <div class="big">Drag an audio file here</div>
+      <button id="pick" class="primary">Choose a file&hellip;</button>
+    </div>
+
+    <h2 id="recent-head" style="font-size:15px;margin:0 0 10px">Episodes</h2>
+    <div id="recent"></div>
+  </div>
+</section>
+
+<!-- ============ editor ============ -->
+<header class="hidden" id="bar">
+  <button id="back" class="plain" title="All episodes">&larr;</button>
+  <span id="title"></span>
+  <span id="lengths"></span>
+  <span class="spacer"></span>
+  <button id="undo" title="Undo (&#8984;Z)">Undo</button>
+  <button id="redo" class="hidden" title="Redo (&#8984;&#8679;Z)">Redo</button>
+  <button id="restore">Put everything back</button>
+  <button id="save" class="primary">Save edited file&hellip;</button>
+  <button id="gear" class="plain" title="Settings">&#9881;</button>
+</header>
+
+<div id="transport" class="hidden">
+  <button id="play" title="Play / pause (space)">&#9654;</button>
+  <span id="clock">0:00 / 0:00</span>
+  <div id="strip"><div class="head" id="head"></div></div>
+</div>
+<div id="detail" class="hidden"><span id="detail-lengths"></span><span id="detail-parts"></span></div>
+
+<main class="hidden" id="stage">
+  <section id="ask" class="hidden">
+    <label for="instructions">What should be cut? Say it in your own words.</label>
+    <textarea id="instructions" rows="2"
+      placeholder="Cut the false starts and anywhere I repeat myself. Leave the jokes."></textarea>
+    <div class="askrow">
+      <button id="find" class="primary">Find cuts for me</button>
+      <span id="askhint"></span>
+    </div>
+  </section>
+  <div id="doc"></div>
+</main>
+
+<div id="pop"></div>
+
+<div id="settings" class="sheet">
+  <div class="box">
+    <h2>Settings</h2>
+
+    <section>
+      <h3>AI suggestions</h3>
+      <p id="key-state" class="state"></p>
+      <div class="keyrow">
+        <input id="key" type="password" autocomplete="off" spellcheck="false"
+               placeholder="Paste a key beginning with sk-ant-">
+        <button id="key-save" class="primary">Save</button>
+      </div>
+      <p id="key-msg" class="state"></p>
+      <div class="askrow">
+        <button id="key-check">Test it</button>
+        <button id="key-remove">Remove the key</button>
+        <button id="key-get" class="plain">Where do I get one?</button>
+      </div>
+    </section>
+
+    <section>
+      <h3>How careful should the AI be?</h3>
+      <div id="models"></div>
+    </section>
+
+    <section>
+      <h3>Sound</h3>
+      <label class="check"><input type="checkbox" id="pref-loudnorm">
+        <span>Even out the volume <i>so quiet and loud parts match</i></span></label>
+      <label class="check"><input type="checkbox" id="pref-trim">
+        <span>Tighten long pauses <i>anything over 1.2 seconds becomes 0.7</i></span></label>
+    </section>
+
+    <div class="row"><button id="settings-done" class="primary">Done</button></div>
+  </div>
+</div>
+
+<div id="overlay">
+  <div class="box">
+    <h2 id="ov-title"></h2>
+    <div class="note" id="ov-note"></div>
+    <input id="ov-input" class="hidden" type="text" maxlength="40"
+           autocomplete="off" spellcheck="false">
+    <div class="bar"><i id="ov-bar"></i></div>
+    <div class="row" id="ov-row"></div>
+  </div>
+</div>
+
+<audio id="audio" preload="metadata"></audio>
+<script src="/static/app.js"></script>
+</body>
+</html>

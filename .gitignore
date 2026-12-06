@@ -1,0 +1,34 @@
+# Nothing here is a secret by accident -- the signing key lives outside the
+# project entirely (~/.podcast-editor-signing-key) and never comes near it.
+# These are the things that are simply not source.
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+dist/
+.env
+
+# Episodes and anything derived from one. A .podcut folder holds someone's
+# recording, their transcript and their edits; none of it belongs in a public
+# repository, and the cost of one slipping in is not recoverable.
+*.podcut/
+episodes/
+excerpts/
+*.mp3
+*.m4a
+*.wav
+*.aac
+*.flac
+*.ogg
+*.mp4
+*.mov
+*.aiff
+*.aif
+
+# Models, which are large and downloaded on demand.
+models/
+
+# Build artefacts and local editor settings.
+podcut.egg-info/
+.claude/

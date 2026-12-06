@@ -1,0 +1,426 @@
+"""The AI pass: propose cuts as word-id ranges, and never trust the answer.
+
+Contract (PRD section 8):
+  in   numbered words grouped into lines + standing rules + episode instructions
+  out  {"cuts": [{start_word_id, end_word_id, reason, note}]}
+
+The model's output goes through podcut.edl.validate_cuts before it can affect
+a single sample of audio. Anything invalid is rejected and logged, and the run
+continues with the cuts that survived -- a bad answer degrades the suggestion
+quality, it cannot corrupt the edit.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Callable
+
+from .config import LLMConfig
+from .edl import Cut, Rejection, merge_overlapping, validate_cuts
+from .transcript import Transcript
+
+ProgressFn = Callable[[float, str], None]
+
+TOOL_NAME = "propose_cuts"
+
+CUTS_TOOL = {
+    "name": TOOL_NAME,
+    "description": (
+        "Report the spans of the transcript that should be cut from the episode. "
+        "Each span is an inclusive range of word ids taken from the transcript you "
+        "were shown. Report an empty list if nothing should be cut."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "cuts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "start_word_id": {
+                            "type": "integer",
+                            "description": "First word to remove, inclusive.",
+                        },
+                        "end_word_id": {
+                            "type": "integer",
+                            "description": "Last word to remove, inclusive. Equal to start_word_id for a single word.",
+                        },
+                        "reason": {
+                            "type": "string",
+                            "enum": ["filler", "retake", "instruction", "other"],
+                            "description": "'instruction' only when the user's episode instructions asked for this specific removal.",
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "One short phrase shown to the user explaining the cut, e.g. \"filler 'um'\" or \"repeated sentence, kept the second take\".",
+                        },
+                    },
+                    "required": ["start_word_id", "end_word_id", "reason", "note"],
+                },
+            }
+        },
+        "required": ["cuts"],
+    },
+}
+
+SYSTEM_PROMPT = """\
+You are the editing assistant for an audio-only podcast. You decide WHAT to cut.
+You never decide how to cut it: deterministic code converts your word ranges
+into audio edits, pads them, and crossfades the joins.
+
+You will be shown part of a transcript as numbered words grouped into lines:
+
+    [1023] so [1024] um [1025] what [1026] I [1027] wanted
+
+Rules you must follow:
+
+* Only ever use word ids that appear in the transcript you were shown. Never
+  invent, guess, or extrapolate an id.
+* Ranges are inclusive and must not overlap each other.
+* A cut must be a contiguous run of words. To remove two separate things,
+  report two cuts.
+* Read the words either side of every cut and say them aloud in your head. If
+  the join does not sound like a sentence a person would say, do not make the
+  cut.
+* You are removing audio of a real person speaking. A wrong cut changes what
+  he is recorded as having said. When unsure, leave it in.
+
+The user reviews every cut you propose before anything is exported, so a
+missed cut costs him a few seconds and a wrong cut costs him his trust in the
+tool. Bias towards caution.
+"""
+
+
+@dataclass
+class Chunk:
+    index: int
+    first_word_id: int
+    last_word_id: int
+    text: str
+    # Ids inside the overlap with the previous chunk: cuts here are likely
+    # duplicates and get merged downstream.
+    overlap_word_ids: frozenset[int] = field(default_factory=frozenset)
+
+
+@dataclass
+class LLMResult:
+    cuts: list[Cut]
+    rejections: list[Rejection]
+    chunks: int
+    input_tokens: int = 0
+    output_tokens: int = 0
+    retries: int = 0
+
+
+def chunk_transcript(transcript: Transcript, cfg: LLMConfig) -> list[Chunk]:
+    """Split into overlapping windows, on segment boundaries where possible."""
+    words = transcript.words
+    if not words:
+        return []
+
+    # Never 0, or the walk below would not advance. Otherwise honour the config
+    # exactly: a small chunk size is a legitimate thing to test with.
+    size = max(1, cfg.chunk_words)
+    overlap = max(0, min(cfg.overlap_words, size // 2))
+
+    chunks: list[Chunk] = []
+    start = 0
+    index = 0
+    while start < len(words):
+        end = min(start + size, len(words)) - 1
+        first_id = words[start].id
+        last_id = words[end].id
+        overlap_ids = frozenset(w.id for w in words[start : start + overlap]) if index else frozenset()
+        chunks.append(
+            Chunk(
+                index=index,
+                first_word_id=first_id,
+                last_word_id=last_id,
+                text=transcript.format_lines(first_id, last_id),
+                overlap_word_ids=overlap_ids,
+            )
+        )
+        if end >= len(words) - 1:
+            break
+        start = end + 1 - overlap
+        index += 1
+    return chunks
+
+
+def speaker_legend(transcript: Transcript) -> str:
+    """Who is who, so that an instruction may name one of them.
+
+    Without this, "cut the guest's tangent" has nothing to attach to: the
+    model would see labels on the lines and no idea which is the host. Talk
+    time is the clue it needs -- on an interview the host is rarely the one
+    talking most, but he is usually the one asking.
+    """
+    from .diarize import summary
+
+    rows = summary(transcript)
+    if len(rows) < 2:
+        return ""
+    total = sum(seconds for _, seconds, _ in rows) or 1.0
+    lines = [
+        f"- {who}: {seconds / total * 100:.0f}% of the talking"
+        for who, seconds, _ in rows
+    ]
+    return "\n".join(
+        ["## Who is speaking"]
+        + lines
+        + [
+            "These labels come from the audio, not from anyone saying a name."
+            " They are reliable about how many voices there are, and a"
+            " handover can be a sentence out. Never cut a line only because of"
+            " the label on it."
+        ]
+    )
+
+
+def build_user_message(
+    chunk: Chunk,
+    chunk_count: int,
+    standing_rules: str,
+    instructions: str,
+    speakers: str = "",
+) -> str:
+    parts = [
+        "## Standing rules (always apply)",
+        standing_rules.strip(),
+        "",
+        "## Instructions for this episode",
+        instructions.strip() if instructions.strip() else "(none for this episode)",
+        "",
+        *([speakers, ""] if speakers else []),
+        f"## Transcript part {chunk.index + 1} of {chunk_count}"
+        f" -- word ids {chunk.first_word_id} to {chunk.last_word_id}",
+    ]
+    if chunk.overlap_word_ids:
+        parts.append(
+            f"The first {len(chunk.overlap_word_ids)} words repeat the end of the"
+            " previous part, for context. Cuts there are fine; duplicates are"
+            " merged automatically."
+        )
+    if chunk_count > 1:
+        parts.append(
+            "This is one part of a longer episode. Do not cut anything that looks"
+            " like a repetition of something you saw in an earlier part -- you can"
+            " only see a window, and the speaker may be making a deliberate callback."
+        )
+    parts += ["", chunk.text, "", f"Call {TOOL_NAME} with the cuts for this part."]
+    return "\n".join(parts)
+
+
+# Roughly how many characters of prompt make one token, measured against the
+# real transcripts in this project. Deliberately on the low side, so the
+# estimate shown to the user errs high rather than low.
+CHARS_PER_TOKEN = 3.4
+
+# What a chunk's tool call costs to write back. Observed proposals are far
+# smaller; this is a ceiling, not an average.
+OUTPUT_TOKENS_PER_CHUNK = 700
+
+
+def estimate_usage(
+    transcript: Transcript, cfg: LLMConfig, instructions: str = ""
+) -> tuple[int, int]:
+    """(input tokens, output tokens) the AI pass would use on this episode.
+
+    Built from the actual prompts, not from a words-per-minute rule, so it
+    tracks the real chunking and the real standing rules.
+    """
+    chunks = chunk_transcript(transcript, cfg)
+    chars = sum(
+        len(build_user_message(c, len(chunks), cfg.standing_rules, instructions))
+        for c in chunks
+    )
+    return round(chars / CHARS_PER_TOKEN), len(chunks) * OUTPUT_TOKENS_PER_CHUNK
+
+
+def estimate_cost_usd(
+    transcript: Transcript, cfg: LLMConfig, usd_per_mtok_in: float,
+    usd_per_mtok_out: float, instructions: str = "",
+) -> float:
+    in_tokens, out_tokens = estimate_usage(transcript, cfg, instructions)
+    return in_tokens / 1e6 * usd_per_mtok_in + out_tokens / 1e6 * usd_per_mtok_out
+
+
+def propose_cuts(
+    transcript: Transcript,
+    instructions: str,
+    cfg: LLMConfig,
+    progress: ProgressFn | None = None,
+    client=None,
+    speaker_names: dict[str, str] | None = None,
+) -> LLMResult:
+    """Run the AI pass over the whole transcript and return validated cuts.
+
+    `speaker_names` are the names he has given the voices. They are applied to
+    what the model reads, so that naming someone in the instructions works.
+    """
+    if client is None:
+        import anthropic
+
+        # With no explicit key, let the SDK find one itself: that covers
+        # ANTHROPIC_API_KEY in the environment and a `ant auth login` session.
+        try:
+            client = (
+                anthropic.Anthropic(api_key=cfg.api_key)
+                if cfg.api_key
+                else anthropic.Anthropic()
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "No Anthropic credentials. Add a key in the window's settings, "
+                "or set ANTHROPIC_API_KEY."
+            ) from exc
+
+    from .diarize import rename
+
+    transcript = rename(transcript, speaker_names)
+    speakers = speaker_legend(transcript)
+    chunks = chunk_transcript(transcript, cfg)
+    all_raw: list[dict] = []
+    rejections: list[Rejection] = []
+    in_tokens = out_tokens = retries = 0
+
+    for chunk in chunks:
+        if progress:
+            progress(chunk.index / max(1, len(chunks)), f"AI pass {chunk.index + 1}/{len(chunks)}")
+
+        messages = [
+            {
+                "role": "user",
+                "content": build_user_message(
+                    chunk, len(chunks), cfg.standing_rules, instructions, speakers
+                ),
+            }
+        ]
+
+        for attempt in range(cfg.max_retries + 1):
+            response = client.messages.create(
+                model=cfg.model,
+                max_tokens=cfg.max_tokens,
+                system=SYSTEM_PROMPT,
+                tools=[CUTS_TOOL],
+                tool_choice={"type": "tool", "name": TOOL_NAME},
+                messages=messages,
+            )
+            usage = getattr(response, "usage", None)
+            if usage is not None:
+                in_tokens += getattr(usage, "input_tokens", 0) or 0
+                out_tokens += getattr(usage, "output_tokens", 0) or 0
+
+            payload, shape_error = extract_tool_payload(response)
+            if shape_error is None:
+                all_raw.extend(payload)
+                break
+
+            # Schema error: hand it straight back and let the model correct itself.
+            retries += 1
+            if attempt >= cfg.max_retries:
+                rejections.append(
+                    Rejection(
+                        "llm_schema",
+                        f"part {chunk.index + 1}: {shape_error} (gave up after"
+                        f" {cfg.max_retries} retries)",
+                        {},
+                    )
+                )
+                break
+            correction = (
+                f"That response could not be used: {shape_error}\n"
+                f"Call {TOOL_NAME} again with valid input. Word ids must be"
+                f" integers between {chunk.first_word_id} and"
+                f" {chunk.last_word_id} that appear in the transcript above."
+            )
+            echo = _assistant_echo(response)
+            # Every tool_use we echo back must be answered by a tool_result with
+            # the same id, or the API rejects the next request.
+            follow_up: list[dict] = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": block["id"],
+                    "is_error": True,
+                    "content": correction,
+                }
+                for block in echo
+                if block.get("type") == "tool_use"
+            ]
+            follow_up.append({"type": "text", "text": correction})
+            messages += [
+                {"role": "assistant", "content": echo},
+                {"role": "user", "content": follow_up},
+            ]
+
+    accepted, validation_rejections = validate_cuts(
+        all_raw, transcript, cfg.max_cut_seconds, source="ai"
+    )
+    rejections.extend(validation_rejections)
+    merged = merge_overlapping(accepted, transcript)
+
+    if progress:
+        progress(1.0, f"{len(merged)} cuts, {len(rejections)} rejected")
+
+    return LLMResult(
+        cuts=merged,
+        rejections=rejections,
+        chunks=len(chunks),
+        input_tokens=in_tokens,
+        output_tokens=out_tokens,
+        retries=retries,
+    )
+
+
+def extract_tool_payload(response) -> tuple[list[dict], str | None]:
+    """Pull the cuts list out of a tool_use block.
+
+    Returns (cuts, None) or ([], "why it is unusable"). Separated out so it can
+    be unit-tested against hand-built responses with no API call.
+    """
+    blocks = getattr(response, "content", None) or []
+    for block in blocks:
+        if getattr(block, "type", None) != "tool_use":
+            continue
+        if getattr(block, "name", None) != TOOL_NAME:
+            continue
+        payload = getattr(block, "input", None)
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except json.JSONDecodeError as exc:
+                return [], f"tool input was not valid JSON ({exc})"
+        if not isinstance(payload, dict):
+            return [], f"tool input was {type(payload).__name__}, expected an object"
+        if "cuts" not in payload:
+            return [], "tool input has no 'cuts' key"
+        cuts = payload["cuts"]
+        if not isinstance(cuts, list):
+            return [], f"'cuts' was {type(cuts).__name__}, expected a list"
+        return cuts, None
+
+    stop = getattr(response, "stop_reason", None)
+    if stop == "max_tokens":
+        return [], "response hit the token limit before finishing the tool call"
+    return [], f"no {TOOL_NAME} tool call in the response (stop_reason={stop!r})"
+
+
+def _assistant_echo(response) -> list[dict]:
+    """Re-serialise an assistant turn so it can go back in the next request."""
+    out: list[dict] = []
+    for block in getattr(response, "content", None) or []:
+        btype = getattr(block, "type", None)
+        if btype == "text":
+            out.append({"type": "text", "text": getattr(block, "text", "")})
+        elif btype == "tool_use":
+            out.append(
+                {
+                    "type": "tool_use",
+                    "id": getattr(block, "id", "toolu_unknown"),
+                    "name": getattr(block, "name", TOOL_NAME),
+                    "input": getattr(block, "input", {}) or {},
+                }
+            )
+    return out or [{"type": "text", "text": "(empty)"}]

@@ -1,0 +1,1060 @@
+/* The editing logic lives in Python (podcut/cutpoints.py, podcut/history.py).
+   This file only shows words, toggles cuts, adds user cuts, and plays audio.
+   If you find yourself computing a cut point here, it belongs in Python. */
+
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const el = {
+  home: $("home"), bar: $("bar"), stage: $("stage"), transport: $("transport"),
+  doc: $("doc"), title: $("title"), lengths: $("lengths"), recent: $("recent"),
+  recentHead: $("recent-head"), drop: $("drop"), pick: $("pick"), back: $("back"),
+  undo: $("undo"), redo: $("redo"), restore: $("restore"), save: $("save"),
+  play: $("play"), clock: $("clock"), strip: $("strip"), head: $("head"),
+  pop: $("pop"), banner: $("banner"), audio: $("audio"), detail: $("detail"),
+  ask: $("ask"), instructions: $("instructions"), find: $("find"), askhint: $("askhint"),
+  detailLengths: $("detail-lengths"), detailParts: $("detail-parts"),
+  settings: $("settings"), gear: $("gear"), gearHome: $("gear-home"),
+  keyInput: $("key"), keyState: $("key-state"), keyMsg: $("key-msg"),
+  keySave: $("key-save"), keyCheck: $("key-check"), keyRemove: $("key-remove"),
+  keyGet: $("key-get"), models: $("models"),
+  prefLoudnorm: $("pref-loudnorm"), prefTrim: $("pref-trim"),
+  settingsDone: $("settings-done"),
+  overlay: $("overlay"), ovTitle: $("ov-title"), ovNote: $("ov-note"),
+  ovBar: $("ov-bar"), ovRow: $("ov-row"), ovInput: $("ov-input"),
+  update: $("update"), updateText: $("update-text"),
+  updateGo: $("update-go"), updateLater: $("update-later"),
+};
+
+const S = {
+  name: null,          // open project
+  transcript: null,
+  plan: null,
+  spans: [],           // word spans, in transcript order
+  posOf: new Map(),    // word id -> position
+  removals: [],        // [{start, end}] seconds, from the server
+  hearing: null,       // a removal we are deliberately playing through
+  nowSpan: null,
+};
+
+// ---------------------------------------------------------------- helpers
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: opts.body instanceof FormData || !opts.body
+      ? opts.headers
+      : { "Content-Type": "application/json", ...(opts.headers || {}) },
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }
+  if (!res.ok) throw new Error((data && data.error) || res.statusText);
+  return data;
+}
+
+const post = (p, body) => api(p, { method: "POST", body: body ? JSON.stringify(body) : "{}" });
+const put = (p, body) => api(p, { method: "PUT", body: JSON.stringify(body || {}) });
+
+function fmt(s) {
+  s = Math.max(0, Math.round(s || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const mm = h ? String(m).padStart(2, "0") : String(m);
+  return (h ? h + ":" : "") + mm + ":" + String(sec).padStart(2, "0");
+}
+
+function plural(n, one, many) { return n === 1 ? `1 ${one}` : `${n} ${many}`; }
+
+function say(text, good = false) {
+  el.banner.textContent = text;
+  el.banner.className = "on" + (good ? " good" : "");
+  clearTimeout(say.t);
+  say.t = setTimeout(() => { el.banner.className = ""; }, good ? 6000 : 9000);
+}
+
+// A modal that is either a progress box or a question. Returns nothing;
+// buttons do the work.
+function modal(title, note, buttons = [], opts = {}) {
+  hidePop();
+  el.ovTitle.textContent = title;
+  el.ovNote.textContent = note || "";
+  el.ovRow.innerHTML = "";
+  for (const b of buttons) {
+    const btn = document.createElement("button");
+    btn.textContent = b.label;
+    if (b.primary) btn.className = "primary";
+    btn.onclick = b.onClick;
+    el.ovRow.appendChild(btn);
+  }
+  // An optional one-line answer, for "who is this?"
+  el.ovInput.classList.toggle("hidden", !opts.ask);
+  if (opts.ask) {
+    el.ovInput.value = opts.value || "";
+    el.ovInput.placeholder = opts.placeholder || "";
+    const primary = buttons.find((b) => b.primary);
+    el.ovInput.onkeydown = (e) => {
+      if (e.key === "Enter" && primary) { e.preventDefault(); primary.onClick(); }
+      if (e.key === "Escape") modalClose();
+    };
+    setTimeout(() => { el.ovInput.focus(); el.ovInput.select(); }, 0);
+  }
+  el.overlay.classList.add("on");
+}
+function modalProgress(frac, note) {
+  el.ovBar.parentElement.classList.remove("hidden");
+  el.ovBar.style.width = Math.round(Math.min(1, Math.max(0, frac)) * 100) + "%";
+  if (note !== undefined) el.ovNote.textContent = note;
+}
+function modalClose() {
+  el.overlay.classList.remove("on");
+  el.ovRow.innerHTML = "";
+  el.ovInput.classList.add("hidden");
+  el.ovInput.onkeydown = null;
+}
+
+/** Poll a job until it finishes. `onTick` gets {progress, message}. */
+async function runJob(job, onTick) {
+  let j = job;
+  while (j.status === "running") {
+    onTick(j);
+    await new Promise((r) => setTimeout(r, 400));
+    j = await api(`/api/jobs/${j.id}`);
+  }
+  onTick(j);
+  if (j.status === "error") throw new Error(j.message || "it failed");
+  return j;
+}
+
+// ---------------------------------------------------------------- home
+
+async function showHome() {
+  stopAudio();
+  S.name = null;
+  for (const n of [el.bar, el.stage, el.transport, el.detail]) n.classList.add("hidden");
+  el.home.classList.remove("hidden");
+  hidePop();
+
+  const list = await api("/api/projects");
+  el.recent.innerHTML = "";
+  el.recentHead.style.display = list.length ? "" : "none";
+  for (const p of list) {
+    const card = document.createElement("button");
+    card.className = "card";
+    const bits = [];
+    if (p.duration) bits.push(fmt(p.duration));
+    if (!p.has_transcript) bits.push("not written out yet");
+    else if (p.n_cuts) bits.push(plural(p.n_cuts, "cut", "cuts"));
+    else bits.push("no cuts yet");
+    card.innerHTML =
+      `<span class="grow"><span class="name"></span><br><span class="meta"></span></span>`;
+    card.querySelector(".name").textContent = p.name;
+    card.querySelector(".meta").textContent = bits.join(" · ");
+    card.onclick = () => openProject(p.name).catch((e) => say(e.message));
+    el.recent.appendChild(card);
+  }
+}
+
+async function importPath(path) {
+  modal("Opening the file", "copying it into its own folder");
+  modalProgress(0.2);
+  try {
+    const p = await post("/api/projects/import", { path });
+    modalClose();
+    await openProject(p.name);
+  } catch (e) { modalClose(); say(e.message); }
+}
+
+async function uploadFile(file) {
+  modal("Opening the file", file.name);
+  modalProgress(0.2);
+  const fd = new FormData();
+  fd.append("file", file);
+  try {
+    const p = await api("/api/projects/upload", { method: "POST", body: fd });
+    modalClose();
+    await openProject(p.name);
+  } catch (e) { modalClose(); say(e.message); }
+}
+
+el.pick.onclick = async () => {
+  // In the Mac window, ask the real file picker. In a plain browser there is
+  // no path to be had, so fall back to an upload.
+  if (window.pywebview && window.pywebview.api) {
+    const path = await window.pywebview.api.pick_audio();
+    if (path) importPath(path);
+    return;
+  }
+  const input = document.createElement("input");
+  input.type = "file";
+  // From the server, so the picker always offers exactly what import takes:
+  // dragging in a .mov used to work while the picker greyed it out.
+  const kinds = (CONFIG && CONFIG.audio_suffixes) || [];
+  input.accept = ["audio/*", "video/*", ...kinds].join(",");
+  input.onchange = () => input.files[0] && uploadFile(input.files[0]);
+  input.click();
+};
+
+for (const [ev, fn] of [
+  ["dragover", (e) => { e.preventDefault(); el.drop.classList.add("over"); }],
+  ["dragleave", () => el.drop.classList.remove("over")],
+  ["drop", (e) => {
+    e.preventDefault();
+    el.drop.classList.remove("over");
+    const f = e.dataTransfer.files[0];
+    if (f) f.path ? importPath(f.path) : uploadFile(f);
+  }],
+]) {
+  el.drop.addEventListener(ev, fn);
+  if (ev !== "dragleave") document.addEventListener(ev, (e) => e.preventDefault());
+}
+
+// ---------------------------------------------------------------- open
+
+async function openProject(name) {
+  const info = await api(`/api/projects/${encodeURIComponent(name)}`);
+  S.name = name;
+  el.title.textContent = name;
+
+  if (!info.has_transcript) {
+    modal("Writing out the words",
+      "This happens once per episode and takes a while — about a third of the episode's length. You can leave it running.");
+    modalProgress(0.02);
+    try {
+      const job = await post(`/api/projects/${encodeURIComponent(name)}/transcribe`);
+      await runJob(job, (j) => modalProgress(j.progress, j.message));
+    } catch (e) {
+      modalClose();
+      say("Could not write out the words: " + e.message);
+      return;
+    }
+    modalClose();
+  }
+
+  S.transcript = await api(`/api/projects/${encodeURIComponent(name)}/transcript`);
+  el.instructions.value = info.instructions || "";
+  S.costs = null;
+  try {
+    CONFIG = { ...(CONFIG || {}), ...(await api("/api/settings")) };
+  } catch { /* leave whatever start-up found */ }
+  paintAsk();
+  el.home.classList.add("hidden");
+  for (const n of [el.bar, el.stage, el.transport]) n.classList.remove("hidden");
+
+  el.audio.src = `/api/projects/${encodeURIComponent(name)}/audio`;
+  renderTranscript();
+  applyPlan(await api(`/api/projects/${encodeURIComponent(name)}/plan`));
+  el.stage.scrollTop = 0;
+}
+
+// ---------------------------------------------------------------- render
+
+function renderTranscript() {
+  el.doc.innerHTML = "";
+  S.spans = [];
+  S.posOf = new Map();
+  const words = S.transcript.words;
+  words.forEach((w, i) => S.posOf.set(w.id, i));
+
+  // Paragraphs: break where the speaker pauses, or every ~110 words, so the
+  // page reads like a document rather than a wall.
+  const segs = S.transcript.segments.length
+    ? S.transcript.segments
+    : [{ word_ids: words.map((w) => w.id), start: 0, end: S.transcript.duration }];
+
+  const names = S.transcript.speaker_names || {};
+  const shown = (label) => names[label] || label;
+
+  let p = null, count = 0, prevEnd = null, prevWho = null;
+  const frag = document.createDocumentFragment();
+  for (const seg of segs) {
+    const gap = prevEnd === null ? 0 : seg.start - prevEnd;
+    const who = seg.speaker || null;
+    // A new voice always starts a new paragraph, whatever the pause: that is
+    // what makes a transcript readable as a conversation.
+    const changed = who !== prevWho;
+    if (!p || changed || gap > 1.2 || count > 110) {
+      p = document.createElement("p");
+      if (who && changed) {
+        const tag = document.createElement("button");
+        tag.className = "who";
+        tag.type = "button";
+        tag.dataset.speaker = who;
+        tag.textContent = shown(who);
+        tag.title = "Click to say who this is";
+        p.appendChild(tag);
+      }
+      frag.appendChild(p);
+      count = 0;
+    }
+    prevWho = who;
+    for (const id of seg.word_ids) {
+      const pos = S.posOf.get(id);
+      if (pos === undefined) continue;
+      const span = document.createElement("span");
+      span.className = "w";
+      span.dataset.w = String(id);
+      span.textContent = words[pos].text;
+      p.appendChild(span);
+      p.appendChild(document.createTextNode(" "));
+      S.spans[pos] = span;
+      count++;
+    }
+    prevEnd = seg.end;
+  }
+  el.doc.appendChild(frag);
+
+  // Any word a segment forgot still has to be clickable and cuttable.
+  words.forEach((w, i) => {
+    if (S.spans[i]) return;
+    const span = document.createElement("span");
+    span.className = "w";
+    span.dataset.w = String(w.id);
+    span.textContent = w.text;
+    el.doc.lastElementChild.appendChild(span);
+    el.doc.lastElementChild.appendChild(document.createTextNode(" "));
+    S.spans[i] = span;
+  });
+}
+
+function applyPlan(plan) {
+  S.plan = plan;
+  S.removals = plan.removals || [];
+
+  for (const span of S.spans) if (span) span.classList.remove("cut");
+  let nWords = 0;
+  for (const c of plan.cuts) {
+    if (!c.enabled) continue;
+    const a = S.posOf.get(c.start_word_id), b = S.posOf.get(c.end_word_id);
+    if (a === undefined || b === undefined) continue;
+    for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
+      if (S.spans[i]) { S.spans[i].classList.add("cut"); nWords++; }
+    }
+  }
+
+  const saved = plan.original_seconds - plan.edited_seconds;
+  el.lengths.innerHTML =
+    `${fmt(plan.original_seconds)} &rarr; <b>${fmt(plan.edited_seconds)}</b>` +
+    (saved > 0.5 ? ` <span class="saved">(${fmt(saved)} shorter)</span>` : "");
+
+  // Where the saving came from, on a line of its own so the header cannot
+  // reflow and shove the buttons about as the numbers change. Pause trimming
+  // runs whether or not anything is cut, so without this a freshly opened
+  // episode looks shorter for no visible reason.
+  const parts = [];
+  if (nWords) parts.push(plural(nWords, "word cut", "words cut"));
+  if (plan.n_pauses) {
+    parts.push(plural(plan.n_pauses, "long pause", "long pauses") + " tightened automatically");
+  }
+  if (plan.skipped && plan.skipped.length) {
+    parts.push(plural(plan.skipped.length, "cut too tight to make", "cuts too tight to make"));
+  }
+  el.detailParts.textContent = parts.join("  \u00b7  ");
+  // At narrow widths the toolbar drops the lengths, so this line carries them.
+  el.detailLengths.textContent =
+    `${fmt(plan.original_seconds)} \u2192 ${fmt(plan.edited_seconds)}` +
+    (saved > 0.5 ? ` (${fmt(saved)} shorter)` : "") +
+    (parts.length ? "  \u00b7  " : "");
+  showDetail(parts.length);
+
+  el.undo.disabled = !plan.can_undo;
+  el.undo.title = plan.can_undo ? `Undo ${plan.undo_label} (⌘Z)` : "Nothing to undo";
+  el.redo.classList.toggle("hidden", !plan.can_redo);
+  el.redo.title = plan.can_redo ? `Redo ${plan.redo_label}` : "";
+  el.restore.disabled = !plan.cuts.some((c) => c.enabled);
+
+  drawStrip();
+}
+
+let detailWanted = false;
+
+function showDetail(hasParts) {
+  detailWanted = !!hasParts;
+  // Hide the strip only when it would be empty: under 900px it still shows
+  // the lengths, because the toolbar no longer does.
+  el.detail.classList.toggle("hidden", !detailWanted && window.innerWidth > 900);
+}
+
+window.addEventListener("resize", () => showDetail(detailWanted));
+
+function drawStrip() {
+  for (const n of [...el.strip.querySelectorAll(".gone")]) n.remove();
+  const total = S.plan.original_seconds || S.transcript.duration || 1;
+  for (const r of S.removals) {
+    const d = document.createElement("div");
+    d.className = "gone";
+    d.style.left = (r.start / total) * 100 + "%";
+    // A 200 ms removal on a 70-minute strip is a third of a pixel: show a
+    // hairline instead of nothing, or the strip would look wrong.
+    d.style.width = `max(1.5px, ${((r.end - r.start) / total) * 100}%)`;
+    el.strip.insertBefore(d, el.head);
+  }
+}
+
+async function refreshPlan(promise) {
+  try { applyPlan(await promise); }
+  catch (e) { say(e.message); }
+}
+
+// ---------------------------------------------------------------- editing
+
+const P = () => `/api/projects/${encodeURIComponent(S.name)}`;
+
+function cutAt(wordId) {
+  // The enabled cut covering this word, if any.
+  const pos = S.posOf.get(wordId);
+  for (const c of S.plan.cuts) {
+    if (!c.enabled) continue;
+    const a = S.posOf.get(c.start_word_id), b = S.posOf.get(c.end_word_id);
+    if (a === undefined || b === undefined) continue;
+    if (pos >= Math.min(a, b) && pos <= Math.max(a, b)) return c;
+  }
+  return null;
+}
+
+el.undo.onclick = () => refreshPlan(post(`${P()}/undo`));
+el.redo.onclick = () => refreshPlan(post(`${P()}/redo`));
+el.restore.onclick = () => {
+  const n = S.plan.cuts.filter((c) => c.enabled).length;
+  // Pause tightening is not a cut and restore-all does not touch it, so do not
+  // promise the full length back while it is still running.
+  const after = S.plan.n_pauses
+    ? "Only the automatic pause tightening stays."
+    : "The episode goes back to its full length.";
+  modal("Put everything back?", `This turns off all ${n} cuts. ${after} You can undo it.`,
+    [
+      { label: "Cancel", onClick: modalClose },
+      { label: "Put everything back", primary: true, onClick: async () => {
+          modalClose();
+          await refreshPlan(post(`${P()}/restore-all`));
+        } },
+    ]);
+  el.ovBar.parentElement.classList.add("hidden");
+};
+
+// ---------------------------------------------------------------- popover
+
+function hidePop() { el.pop.classList.remove("on"); }
+
+function showPop(rect, buttons) {
+  el.pop.innerHTML = "";
+  for (const b of buttons) {
+    if (b.text !== undefined) {        // a plain note, not a choice
+      const note = document.createElement("span");
+      note.className = "note";
+      note.textContent = b.text;
+      el.pop.appendChild(note);
+      continue;
+    }
+    const btn = document.createElement("button");
+    btn.textContent = b.label;
+    btn.onclick = (e) => { e.stopPropagation(); b.onClick(); };
+    el.pop.appendChild(btn);
+  }
+  el.pop.classList.add("on");
+  const w = el.pop.offsetWidth, h = el.pop.offsetHeight;
+  const x = Math.min(Math.max(8, rect.left + rect.width / 2 - w / 2), innerWidth - w - 8);
+  // Flip below the word when there is no room above it. The boundary is the
+  // top of the transcript, not of the window, or the popover would float over
+  // the toolbar.
+  const ceiling = el.stage.getBoundingClientRect().top;
+  let y = rect.top + scrollY - h - 9;
+  if (rect.top - h - 9 < ceiling) y = rect.bottom + scrollY + 9;
+  el.pop.style.left = x + "px";
+  el.pop.style.top = y + "px";
+}
+
+/** Word ids the user has selected, or null. */
+function selectedRange() {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!el.doc.contains(range.commonAncestorContainer)) return null;
+
+  const touched = [...el.doc.querySelectorAll(".w")].filter((s) => range.intersectsNode(s));
+  if (!touched.length) return null;
+  const ids = touched.map((s) => Number(s.dataset.w));
+  const positions = ids.map((id) => S.posOf.get(id)).filter((p) => p !== undefined);
+  if (!positions.length) return null;
+  const lo = Math.min(...positions), hi = Math.max(...positions);
+  return {
+    startId: S.transcript.words[lo].id,
+    endId: S.transcript.words[hi].id,
+    rect: range.getBoundingClientRect(),
+    count: hi - lo + 1,
+  };
+}
+
+async function cutSelection() {
+  const r = selectedRange();
+  if (!r) return;
+  window.getSelection().removeAllRanges();
+  hidePop();
+  await refreshPlan(post(`${P()}/cuts`, { start_word_id: r.startId, end_word_id: r.endId }));
+}
+
+document.addEventListener("selectionchange", () => {
+  if (!S.name) return;
+  const r = selectedRange();
+  if (!r) { if (el.pop.dataset.mode === "sel") hidePop(); return; }
+  el.pop.dataset.mode = "sel";
+  showPop(r.rect, [
+    { label: "✂ Cut this", onClick: cutSelection },
+    { label: "▶ Hear it", onClick: () => {
+        const w = S.transcript.words[S.posOf.get(r.startId)];
+        const end = S.transcript.words[S.posOf.get(r.endId)].end;
+        playFrom(w.start, { until: end, through: true });
+      } },
+  ]);
+});
+
+el.doc.addEventListener("click", (e) => {
+  const span = e.target.closest(".w");
+  if (!span) return;
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed) return;                    // a drag, not a click
+  const id = Number(span.dataset.w);
+  const word = S.transcript.words[S.posOf.get(id)];
+  const cut = cutAt(id);
+
+  if (!cut) { playFrom(word.start); hidePop(); return; }
+
+  el.pop.dataset.mode = "cut";
+  const a = S.posOf.get(cut.start_word_id), b = S.posOf.get(cut.end_word_id);
+  const from = S.transcript.words[Math.min(a, b)].start;
+  const to = S.transcript.words[Math.max(a, b)].end;
+  const why = cut.note || { filler: "a filler word", retake: "a repeated start",
+                            instruction: "what you asked for" }[cut.reason];
+  showPop(span.getBoundingClientRect(), [
+    ...(cut.source === "ai" && why ? [{ text: why }] : []),
+    { label: "▶ Hear what was cut", onClick: () => playFrom(from, { until: to, through: true }) },
+    { label: "↩ Put this back", onClick: async () => {
+        hidePop();
+        await refreshPlan(post(`${P()}/cuts/${cut.id}/enabled`, { enabled: false }));
+      } },
+  ]);
+});
+
+// Click a speaker's name to say who it really is. The name is kept beside the
+// transcript, not in it: renaming must never rewrite the words.
+el.doc.addEventListener("click", async (e) => {
+  const tag = e.target.closest(".who");
+  if (!tag) return;
+  const label = tag.dataset.speaker;
+  // Names are stored by position ("1" is whoever talks most), because the
+  // transcript keeps the canonical label and is never rewritten.
+  const position = (label.match(/\d+/) || [])[0];
+  if (!position) return;
+  const names = S.transcript.speaker_names || {};
+  const shown = names[label] || "";
+  const save = async () => {
+    const name = el.ovInput.value.trim();
+    modalClose();
+    try {
+      const got = await put(`${P()}/speakers`, { names: { [position]: name } });
+      S.transcript.speaker_names = got.names || {};
+      renderTranscript();
+      applyPlan(S.plan);
+    } catch (err) { say(err.message); }
+  };
+  modal("Who is this?",
+        `Every “${shown || label}” in the transcript gets this name. Leave it empty to go back to ${label}.`,
+        [{ label: "Save", primary: true, onClick: save },
+         { label: "Cancel", onClick: modalClose }],
+        { ask: true, value: shown, placeholder: label });
+});
+
+document.addEventListener("mousedown", (e) => {
+  if (!el.pop.contains(e.target) && !e.target.closest(".w")) hidePop();
+});
+
+// ---------------------------------------------------------------- playback
+
+let stopAt = null;          // pause here (hearing a selection)
+let playThrough = false;    // ignore removals while hearing a cut
+
+function playFrom(t, opts = {}) {
+  stopAt = opts.until ?? null;
+  playThrough = !!opts.through;
+  el.audio.currentTime = Math.max(0, t);
+  el.audio.play().catch(() => {});
+}
+
+function stopAudio() { el.audio.pause(); stopAt = null; playThrough = false; }
+
+el.play.onclick = () => {
+  if (el.audio.paused) { stopAt = null; playThrough = false; el.audio.play().catch(() => {}); }
+  else el.audio.pause();
+};
+
+for (const ev of ["play", "pause"]) {
+  el.audio.addEventListener(ev, () => {
+    el.play.innerHTML = el.audio.paused ? "&#9654;" : "&#10073;&#10073;";
+  });
+}
+
+/** The removal containing t, if any. */
+function removalAt(t) {
+  let lo = 0, hi = S.removals.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1, r = S.removals[mid];
+    if (t < r.start) hi = mid - 1;
+    else if (t >= r.end) lo = mid + 1;
+    else return r;
+  }
+  return null;
+}
+
+el.audio.addEventListener("timeupdate", () => {
+  const t = el.audio.currentTime;
+
+  if (stopAt !== null && t >= stopAt) { el.audio.pause(); stopAt = null; playThrough = false; }
+  else if (!playThrough) {
+    // Playing the EDITED episode: jump over anything that is cut. This is the
+    // same removal list the export uses, so what he hears is what he gets
+    // (minus the 15 ms crossfade, which only the export applies).
+    const r = removalAt(t);
+    if (r) { el.audio.currentTime = r.end + 0.001; return; }
+  }
+
+  const total = S.plan ? S.plan.original_seconds : el.audio.duration || 1;
+  el.head.style.left = (t / total) * 100 + "%";
+  el.clock.textContent = `${fmt(editedPositionOf(t))} / ${fmt(S.plan ? S.plan.edited_seconds : total)}`;
+  highlight(t);
+});
+
+/** Where we are in the EDITED episode, which is the number he cares about. */
+function editedPositionOf(t) {
+  let gone = 0;
+  for (const r of S.removals) {
+    if (r.end <= t) gone += r.end - r.start;
+    else if (r.start < t) gone += t - r.start;
+    else break;
+  }
+  return t - gone;
+}
+
+function highlight(t) {
+  const words = S.transcript.words;
+  let lo = 0, hi = words.length - 1, found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (t < words[mid].start) hi = mid - 1;
+    else if (t > words[mid].end) lo = mid + 1;
+    else { found = mid; break; }
+  }
+  const span = found >= 0 ? S.spans[found] : null;
+  if (span === S.nowSpan) return;
+  if (S.nowSpan) S.nowSpan.classList.remove("now");
+  S.nowSpan = span;
+  if (!span) return;
+  span.classList.add("now");
+  const box = span.getBoundingClientRect();
+  if (box.top < 70 || box.bottom > innerHeight - 70) {
+    span.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+}
+
+el.strip.addEventListener("click", (e) => {
+  const box = el.strip.getBoundingClientRect();
+  const total = S.plan ? S.plan.original_seconds : el.audio.duration || 1;
+  playFrom(((e.clientX - box.left) / box.width) * total);
+});
+
+// ---------------------------------------------------------------- export
+
+el.save.onclick = async () => {
+  const n = S.plan.cuts.filter((c) => c.enabled).length;
+  modal("Save the edited episode?",
+    n ? `${plural(n, "cut", "cuts")} will be applied. The recording you started with is not touched.`
+      : "Nothing is cut yet, so this will just re-save the episode as it is.",
+    [
+      { label: "Cancel", onClick: modalClose },
+      { label: "Save it", primary: true, onClick: doExport },
+    ]);
+  el.ovBar.parentElement.classList.add("hidden");
+};
+
+async function doExport() {
+  modal("Saving", "this takes a minute or two");
+  modalProgress(0.05);
+  try {
+    const job = await post(`${P()}/export`, { loudnorm: true });
+    const done = await runJob(job, (j) => modalProgress(j.progress, j.message));
+    const file = (done.result.files || [])[0];
+    const where = `${P()}/exports/${file}`;
+    modal("Saved", `${file} — ${fmt(done.result.seconds)} long.` +
+      (done.result.original_unchanged ? " Your original recording is untouched." : ""),
+      [
+        { label: "Show the file", onClick: async () => {
+            if (window.pywebview && window.pywebview.api) {
+              await window.pywebview.api.reveal(S.name, file);
+            } else { window.open(where, "_blank"); }
+          } },
+        { label: "Done", primary: true, onClick: modalClose },
+      ]);
+    el.ovBar.parentElement.classList.add("hidden");
+  } catch (e) {
+    modalClose();
+    say("Could not save: " + e.message);
+  }
+}
+
+// ---------------------------------------------------------------- ask the AI
+
+el.find.onclick = async () => {
+  if (!(CONFIG && CONFIG.has_key)) { openSettings(); return; }
+  modal("Reading the episode", "the AI is deciding what to suggest");
+  modalProgress(0.03);
+  try {
+    const job = await post(`${P()}/suggest`, { instructions: el.instructions.value.trim() });
+    const done = await runJob(job, (j) => modalProgress(j.progress, j.message));
+    modalClose();
+    await refreshPlan(api(`${P()}/plan`));
+    const n = done.result.n_cuts, bad = done.result.n_rejected;
+    say(
+      `${plural(n, "cut suggested", "cuts suggested")}. Nothing is final — click any ` +
+      "crossed-out words to hear them or put them back." +
+      (bad ? ` (${plural(bad, "suggestion", "suggestions")} did not match the transcript ` +
+             `and ${bad === 1 ? "was" : "were"} dropped.)` : ""),
+      true,
+    );
+  } catch (e) {
+    modalClose();
+    say("The AI pass failed: " + e.message);
+  }
+};
+
+// Keep what he typed, so running it again does not mean typing it again.
+el.instructions.addEventListener("change", () => {
+  if (!S.name) return;
+  api(`${P()}/instructions`,
+      { method: "PUT", body: JSON.stringify({ text: el.instructions.value }) })
+    .catch(() => {});
+});
+
+el.back.onclick = () => showHome().catch((e) => say(e.message));
+
+
+// ---------------------------------------------------------------- settings
+
+// The key itself never comes back from the server; only whether one is set
+// and its last four characters, so two keys can be told apart.
+let CONFIG = null;
+
+function describeKey(c) {
+  const where = {
+    keychain: "It is kept in this Mac's Keychain.",
+    file: "It is kept in a private file in your home folder.",
+  }[c.key_source] || "";
+  switch (c.key_source) {
+    case null:
+    case undefined:
+      return ["No key saved yet. Without one the AI cannot suggest cuts; everything else works.", ""];
+    case "environment":
+      return ["A key is set in this computer's environment, so it is managed outside this app.", "good"];
+    case "ant":
+      return ["Signed in with the Anthropic command line.", "good"];
+    default:
+      return [`A key is saved (ending ${c.key_hint}). ${where}`, "good"];
+  }
+}
+
+function paintSettings(c) {
+  CONFIG = { ...(CONFIG || {}), ...c };
+  const [text, tone] = describeKey(CONFIG);
+  el.keyState.textContent = text;
+  el.keyState.className = "state " + tone;
+
+  const editable = CONFIG.editable !== false;
+  el.keyInput.disabled = !editable;
+  el.keySave.disabled = !editable;
+  el.keyRemove.disabled = !editable || !CONFIG.has_key;
+  el.keyCheck.disabled = !CONFIG.has_key;
+
+  el.prefLoudnorm.checked = !!CONFIG.loudnorm;
+  el.prefTrim.checked = !!CONFIG.trim_silence;
+  paintModels();
+  paintAsk();
+}
+
+/** With no key the box stays visible and becomes the way in to Settings:
+    hidden, nobody would ever find the feature. */
+function paintAsk() {
+  if (!S.name) return;
+  const ready = !!(CONFIG && CONFIG.has_key);
+  el.ask.classList.remove("hidden");
+  el.instructions.disabled = !ready;
+  el.find.textContent = ready ? "Find cuts for me" : "Set up the AI\u2026";
+  const chosen = (CONFIG.models || []).find((m) => m.id === CONFIG.model);
+  el.askhint.textContent = ready
+    ? ""
+    : `Needs an Anthropic key — ${chosen ? money(chosen.reference_usd) : "a few pence"} an episode.`;
+}
+
+function paintModels() {
+  if (!CONFIG || !CONFIG.models) return;
+  el.models.innerHTML = "";
+  for (const m of CONFIG.models) {
+    const usd = (S.costs && S.costs[m.id] !== undefined) ? S.costs[m.id] : m.reference_usd;
+    const per = (S.costs && S.costs[m.id] !== undefined)
+      ? "for this episode" : `for a ${CONFIG.reference_minutes}-minute episode`;
+
+    const row = document.createElement("label");
+    row.className = "choice" + (m.id === CONFIG.model ? " on" : "");
+    row.innerHTML =
+      `<input type="radio" name="model">` +
+      `<span class="grow"><span class="price"></span>` +
+      `<span class="label"></span><span class="blurb"></span></span>`;
+    row.querySelector("input").checked = m.id === CONFIG.model;
+    row.querySelector(".label").textContent = m.label;
+    row.querySelector(".price").textContent = `${money(usd)} ${per}`;
+    row.querySelector(".blurb").textContent = m.blurb;
+    row.onclick = () => savePrefs({ model: m.id });
+    el.models.appendChild(row);
+  }
+}
+
+/** Pennies read better than $0.0185 for someone deciding if this is worth it. */
+function money(usd) {
+  if (usd === undefined || usd === null) return "";
+  if (usd < 0.01) return "under 1\u00a2";
+  if (usd < 1) return `about ${Math.round(usd * 100)}\u00a2`;
+  return `about $${usd.toFixed(2)}`;
+}
+
+async function openSettings() {
+  hidePop();
+  el.settings.classList.add("on");
+  el.keyMsg.textContent = "";
+  el.keyInput.value = "";
+  try {
+    paintSettings(await api("/api/settings"));
+    if (S.name) {
+      const cost = await api(`${P()}/cost`);
+      S.costs = Object.fromEntries(cost.models.map((m) => [m.id, m.usd]));
+      paintModels();
+    }
+  } catch (e) { say(e.message); }
+}
+
+function closeSettings() {
+  el.settings.classList.remove("on");
+  el.keyInput.value = "";          // never leave a key sitting in the field
+}
+
+async function savePrefs(patch) {
+  try {
+    paintSettings(await api("/api/settings", { method: "PUT", body: JSON.stringify(patch) }));
+    if (S.name) await refreshPlan(api(`${P()}/plan`));   // trim_silence changes it
+  } catch (e) { say(e.message); }
+}
+
+function keyBusy(busy, note) {
+  for (const b of [el.keySave, el.keyCheck, el.keyRemove]) b.disabled = busy;
+  el.keyMsg.className = "state";
+  el.keyMsg.textContent = note || "";
+}
+
+el.keySave.onclick = async () => {
+  const key = el.keyInput.value.trim();
+  if (!key) { el.keyMsg.className = "state bad"; el.keyMsg.textContent = "Paste a key first."; return; }
+  keyBusy(true, "Saving and checking it\u2026");
+  try {
+    const res = await api("/api/settings/key", { method: "PUT", body: JSON.stringify({ key }) });
+    el.keyInput.value = "";
+    paintSettings(res);
+    el.keyMsg.className = "state " + (res.ok ? "good" : "bad");
+    el.keyMsg.textContent = res.message;
+  } catch (e) {
+    el.keyMsg.className = "state bad";
+    el.keyMsg.textContent = e.message;
+  } finally { keyBusy(false, el.keyMsg.textContent); paintSettings(CONFIG); }
+};
+
+el.keyCheck.onclick = async () => {
+  keyBusy(true, "Checking\u2026");
+  try {
+    const res = await api("/api/settings/key/check", { method: "POST" });
+    paintSettings(res);
+    el.keyMsg.className = "state " + (res.ok ? "good" : "bad");
+    el.keyMsg.textContent = res.message;
+  } catch (e) {
+    el.keyMsg.className = "state bad";
+    el.keyMsg.textContent = e.message;
+  } finally { keyBusy(false, el.keyMsg.textContent); paintSettings(CONFIG); }
+};
+
+el.keyRemove.onclick = async () => {
+  try {
+    paintSettings(await api("/api/settings/key", { method: "DELETE" }));
+    el.keyMsg.className = "state";
+    el.keyMsg.textContent = "Removed.";
+  } catch (e) { say(e.message); }
+};
+
+el.keyGet.onclick = async () => {
+  if (window.pywebview && window.pywebview.api) await window.pywebview.api.open_console();
+  else window.open(CONFIG.console_url, "_blank");
+};
+
+el.prefLoudnorm.onchange = () => savePrefs({ loudnorm: el.prefLoudnorm.checked });
+el.prefTrim.onchange = () => savePrefs({ trim_silence: el.prefTrim.checked });
+
+el.gear.onclick = openSettings;
+el.gearHome.onclick = openSettings;
+el.settingsDone.onclick = closeSettings;
+el.settings.addEventListener("mousedown", (e) => {
+  if (e.target === el.settings) closeSettings();
+});
+
+// ---------------------------------------------------------------- keys
+
+document.addEventListener("keydown", (e) => {
+  if (el.settings.classList.contains("on")) {
+    if (e.key === "Escape") closeSettings();
+    return;
+  }
+  if (!S.name || el.overlay.classList.contains("on")) return;
+  if (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT") return;
+  const mod = e.metaKey || e.ctrlKey;
+
+  if (mod && e.key.toLowerCase() === "z") {
+    e.preventDefault();
+    if (e.shiftKey) { if (S.plan.can_redo) el.redo.click(); }
+    else if (S.plan.can_undo) el.undo.click();
+    return;
+  }
+  if (e.key === " ") { e.preventDefault(); el.play.onclick(); return; }
+  if (e.key === "Backspace" || e.key === "Delete") {
+    if (selectedRange()) { e.preventDefault(); cutSelection(); }
+    return;
+  }
+  if (e.key === "Escape") { hidePop(); window.getSelection().removeAllRanges(); }
+});
+
+// ---------------------------------------------------------------- updating
+
+/* The whole of the update interface. Three states and nothing else:
+     - nothing to say        the strip stays hidden
+     - a new version         one sentence and an Update button
+     - something went wrong  the same strip, in the warning colour, no button
+
+   The strip is never shown while a check is still in flight, so it appears
+   once, with an answer, instead of flickering into existence. */
+
+function updateStrip(html, kind) {
+  el.updateText.innerHTML = html;
+  el.update.className = kind ? kind : "";
+  el.update.classList.remove("hidden");
+}
+
+function hideUpdateStrip() { el.update.classList.add("hidden"); }
+
+/** Install it, then offer the restart. The only button that runs new code. */
+async function applyUpdate(version) {
+  el.updateGo.disabled = true;
+  modal("Updating\u2026", "Fetching and checking version " + version + ".");
+  modalProgress(0.25);
+  try {
+    const done = await post("/api/update");
+    modalProgress(1, "");
+    if (done.restartable) {
+      modal(
+        "Updated to " + done.version,
+        "The window needs to reopen to use it. Nothing of yours has changed.",
+        [
+          { label: "Reopen now", primary: true, onClick: async () => {
+              modal("Reopening\u2026", "This takes a few seconds.");
+              try { await post("/api/update/restart"); }
+              catch (e) { modal("Nearly there", "Quit Podcast Editor and open it "
+                                + "again to finish. (" + e.message + ")",
+                                [{ label: "OK", primary: true, onClick: modalClose }]); }
+            } },
+          { label: "Later", onClick: () => {
+              modalClose();
+              updateStrip("Version " + done.version + " is installed. It starts "
+                          + "being used the next time you open the app.", "done");
+              el.updateGo.classList.add("hidden");
+              el.updateLater.textContent = "Dismiss";
+            } },
+        ]
+      );
+    } else {
+      modal("Updated to " + done.version,
+            "Quit Podcast Editor and open it again to finish.",
+            [{ label: "OK", primary: true, onClick: modalClose }]);
+    }
+  } catch (e) {
+    modalClose();
+    // Includes the case that matters most: an update that did not verify.
+    // No retry button -- retrying would simply fetch the same bad thing.
+    updateStrip("This update could not be installed. <i>" + escapeHtml(e.message)
+                + "</i>", "bad");
+    el.updateGo.classList.add("hidden");
+    el.updateLater.textContent = "Dismiss";
+  } finally {
+    el.updateGo.disabled = false;
+  }
+}
+
+function escapeHtml(text) {
+  const d = document.createElement("div");
+  d.textContent = String(text == null ? "" : text);
+  return d.innerHTML;
+}
+
+/** Ask the server what it found, waiting out a check that is still running. */
+async function checkForUpdate() {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    let u;
+    try { u = await api("/api/update"); } catch { return; }
+
+    if (u.just_updated) {
+      updateStrip("Updated to version " + escapeHtml(u.just_updated) + ".", "done");
+      el.updateGo.classList.add("hidden");
+      el.updateLater.textContent = "Dismiss";
+      return;
+    }
+    if (!u.checking) {
+      if (!u.available) return;                     // up to date, or not set up
+      const notes = u.notes ? "<i>" + escapeHtml(u.notes) + "</i>" : "";
+      if (u.can_apply) {
+        updateStrip("Version " + escapeHtml(u.version)
+                    + " is available. You have " + escapeHtml(u.current) + ". " + notes);
+        el.updateGo.onclick = () => applyUpdate(u.version);
+      } else if (u.needs_installer) {
+        updateStrip("Version " + escapeHtml(u.version) + " is available, but it "
+                    + "needs installing rather than updating. " + notes);
+        el.updateGo.classList.add("hidden");
+      } else {
+        updateStrip("Version " + escapeHtml(u.version) + " is available, but this "
+                    + "copy cannot update itself. <i>" + escapeHtml(u.problem) + "</i>");
+        el.updateGo.classList.add("hidden");
+      }
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+}
+
+el.updateLater.onclick = hideUpdateStrip;
+
+// ---------------------------------------------------------------- start
+
+(async function start() {
+  try {
+    const health = await api("/api/health");
+    CONFIG = { ...health };
+    if (!health.ffmpeg) {
+      say("ffmpeg is not installed, so audio cannot be read. See the README.");
+    }
+    await showHome();
+    const only = new URLSearchParams(location.search).get("open");
+    if (only) await openProject(only);
+  } catch (e) { say("Could not start: " + e.message); }
+  // Last, and never awaited by anything above it: whether there is a new
+  // version is the least urgent thing the window does.
+  checkForUpdate();
+})();
+
+window.podcut = { openProject, showHome, S };   // for the window shell and tests

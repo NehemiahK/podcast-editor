@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "podcut"
+version = "0.1.0"
+description = "Edit a podcast by editing its transcript. The AI decides what to cut; deterministic code does the cutting."
+requires-python = ">=3.11"
+
+# Deliberately small. Exact versions live in requirements.lock (generated from a
+# real install); these are the compatible ranges.
+dependencies = [
+    "faster-whisper>=1.1,<2",
+    "anthropic>=0.40,<1",
+    "numpy>=1.26,<3",
+    # Who is speaking. 20 MB of wheel, no torch, no account -- see
+    # podcut/diarize.py. The models it needs are a separate 36 MB download.
+    "sherpa-onnx>=2.0,<3",
+    # The transcription backend: whisper.cpp with Metal on Apple Silicon.
+    # The default -- see WhisperConfig.backend for the measurements.
+    "pywhispercpp>=1.5,<2",
+    # Signature checking for the self-updater, and nothing else. The updater
+    # is the one place here that installs code, so it verifies an Ed25519
+    # signature made by a key that never touches the server the update comes
+    # from. podcut/update.py explains what that buys.
+    "cryptography>=42,<53",
+    # A static ffmpeg binary, so a Mac with no Homebrew can still read and
+    # write audio. A system ffmpeg is preferred when there is one; see
+    # podcut/audio.py.
+    "imageio-ffmpeg>=0.5,<1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+# The Mac window. The command line works without any of this.
+app = [
+    "pywebview>=6.2,<7",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.30,<1",
+    "python-multipart>=0.0.20,<0.1",
+    "pyobjc-framework-WebKit>=10; sys_platform == 'darwin'",
+]
+
+[project.scripts]
+podcut = "podcut.cli:main"
+podcut-app = "podcut.app:main"
+
+[tool.setuptools]
+packages = ["podcut"]
+
+[tool.setuptools.package-data]
+podcut = ["web/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

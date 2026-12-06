@@ -1,0 +1,1137 @@
+# podcut
+
+Edit a podcast by editing its transcript.
+
+Two ways in, over the same core:
+
+- **A Mac window** — "Podcast Editor". Double-click, drag in an episode, read
+  the transcript, select words and cut them, press Save. No Terminal, no
+  browser, no localhost URL. This is the one your dad uses. See
+  [section 2](#2-the-mac-window).
+- **A command line** — `podcut transcribe / suggest / render / verify`, for
+  measuring, tuning and debugging. See [section 4](#4-the-commands).
+
+Milestone 1 (the splicing) was built and tuned first, on purpose: it is the
+part that decides whether the whole idea works. If the joins are audible, no
+amount of UI saves it. They are not — [section 6b](#6b-what-tuning-on-a-real-episode-actually-showed)
+has the measurements and the blind listening test.
+
+The guiding rule is built into the structure, not just the docs:
+
+- The AI only ever returns **word id ranges**. It never sees audio and never
+  produces audio.
+- Deterministic, tested code turns those ranges into cut points, pads them,
+  snaps them into silence and crossfades the joins.
+- The window adds **no editing logic of its own**. It toggles `enabled` on
+  cuts and adds `source: "user"` ones; every decision about where a cut
+  actually lands is made in `podcut/cutpoints.py`, where it is tested.
+- The original file is copied once, made read-only, hashed, and never written
+  to again. `podcut verify` re-hashes it on demand.
+
+---
+
+## 1. Setup
+
+### Sending it to someone
+
+```bash
+.venv/bin/python scripts/make_release.py
+```
+
+That writes `dist/PodcastEditor-<version>.zip` — about 200 KB, because the
+models are downloaded during setup rather than shipped. Small enough to
+email. Inside it:
+
+```
+READ ME FIRST.txt            what to double-click, and the Gatekeeper step
+Install Podcast Editor       double-click this
+GUIDE.md                     how to use the app
+README.md                    this file
+install.sh, podcut/, ...     the thing itself
+```
+
+The release is built from a **list**, not by excluding things — see
+`CONTENTS` in the script. Building by exclusion is one forgotten rule away
+from shipping an episode, a transcript or an API key, so a new file has to be
+added there on purpose to go out.
+
+The installer needs **nothing on the Mac first**: no Homebrew, no Xcode
+command line tools, no Python. It brings its own Python (24 MB, private to
+the app) when the Mac has none new enough, and its own ffmpeg comes in with
+the Python packages. It installs itself into
+`~/Library/Application Support/Podcast Editor`, so the downloaded folder is
+disposable afterwards.
+
+**The one thing to warn them about:** macOS quarantines anything downloaded,
+so the first double-click is refused with "cannot be opened because it is
+from an unidentified developer". The fix is to right-click it and choose
+**Open**, which `READ ME FIRST.txt` says in those words. The installer clears
+the quarantine flag from the rest of the folder as its first act, so nothing
+else trips over it — including the app it builds, which is created on their
+Mac and so is never quarantined at all.
+
+### Why this is not a .app you drag to Applications
+
+It is the obvious thing to want, and it would be worse. An app bundle has to
+be **signed with an Apple Developer ID and notarised** ($99/year) or macOS
+treats it exactly like this zip — except that the escape hatch is harder, not
+easier. For an unsigned *script* like the installer, right-click → Open works
+on every macOS. For an unsigned *app*, macOS 15 removed that bypass: the user
+has to open System Settings, find Privacy & Security, scroll to a message
+about the blocked app and click "Open Anyway". That is more steps, in a place
+non-technical people do not go, for the same outcome.
+
+So an app bundle is the right answer only together with a paid Developer ID,
+and with one the whole question disappears — a signed, notarised app opens on
+a double-click with no warning at all. Until then the installer script is the
+gentler path, and what it builds *is* a real Mac app: it lands in
+`~/Applications`, opens from Spotlight, and has its own window and Dock icon.
+
+### Or, from a terminal
+
+One command, on his Mac:
+
+```bash
+./install.sh
+```
+
+That installs ffmpeg and Python if they are missing (through Homebrew),
+installs the app's packages, downloads the speech model so the first episode
+is not a surprise wait, and builds **~/Applications/Podcast Editor.app**. It
+takes about ten minutes, most of it the 1.5 GB model download, and it is safe
+to run again — it skips whatever is already done.
+
+If Homebrew is not installed it stops and gives you the one line to paste
+first. Options: `--skip-model`, `--cpu-model`, `--name "Something Else"`,
+`--projects ~/Documents/Episodes`.
+
+When it finishes, open **Podcast Editor** from Spotlight. That is the whole
+setup. Everything below is for working on the code.
+
+**[GUIDE.md](GUIDE.md) is the page to hand to whoever actually uses it** — how
+to open an episode, cut, name the voices, save, and what is normal rather than
+broken. No jargon, nothing about Python.
+
+### For development
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ".[app,dev]"
+.venv/bin/podcut doctor
+```
+
+`doctor` should end with `Ready.` If something says `MISSING`, section 9 has
+the fix. Then run the self-test — it builds a fake 60-second episode, cuts it
+and renders it, so you can confirm the machinery works before spending 20
+minutes transcribing something real. No API key, no model download:
+
+```bash
+.venv/bin/python scripts/selftest.py
+```
+
+---
+
+## 2. The Mac window
+
+### Where it comes from
+
+`install.sh` builds it. Open it from Spotlight, or drag it onto the Dock so it
+is one click away. Episodes live in **~/Podcast Editor** — one folder each,
+holding the original recording, the transcript, the list of cuts and the
+finished file.
+
+Rebuild it (`.venv/bin/python scripts/make_mac_app.py`, or just run
+`./install.sh` again) if you move the project folder or recreate the virtual
+environment: the app is a thin shell around the code where it sits, not a
+frozen copy of it. To give it an icon: `--icon some-art.icns`.
+
+### Using it
+
+1. **Drag an episode in**, or click *Choose a file…*.
+2. **Wait once** while the words are written out. This takes roughly a third of
+   the episode's length — about 25 minutes for a 70-minute show — and only
+   happens once per episode. It is all local; nothing is uploaded.
+3. **Read the transcript.** Click any word to hear the episode from there. Each
+   paragraph says who is talking — click *Speaker 1* once to give that voice a
+   real name, and every paragraph of theirs takes it.
+4. **Select words and cut them.** Drag across them and press *Cut this*, or the
+   Delete key. Cut words stay on screen with a line through them.
+5. **Click a crossed-out word** to hear what was cut, or to put it back.
+6. **Save edited file…** writes the MP3 into the episode's folder.
+
+The header always shows what you started with, what you would get, and where
+the saving came from. Playing the episode plays the *edited* version: it skips
+over everything that is cut, so what you hear is what you get.
+
+### Keyboard
+
+| Key | What it does |
+|---|---|
+| Space | Play / pause |
+| Delete | Cut the selected words |
+| ⌘Z | Undo |
+| ⌘⇧Z | Redo |
+| Esc | Clear the selection |
+
+### Three things worth knowing
+
+**Long pauses are tightened automatically.** Any silence over 1.2 s is pulled
+back to 0.7 s, whether or not you cut anything. That is why a freshly opened
+episode is already a little shorter than the recording. The header says how
+much of the saving is that, and how much is your cuts. *Put everything back*
+turns off every cut but leaves the pause tightening; to turn that off too,
+there is a checkbox under the gear.
+
+**The speaker names are a guess, and a useful one.** They come from the audio,
+not from anyone saying a name, so the app is reliable about *how many* voices
+there are and occasionally puts a handover a sentence early or late. Renaming
+a voice is cosmetic in the best way: it changes nothing but what you read, and
+it tells the AI pass who you mean when you write "trim the guest's tangent".
+
+**Nothing is destructive.** The original recording is copied once, made
+read-only, hashed, and never written to again. Every edit is a line in a list,
+undoable, and the export re-reads the original each time. After every save the
+app re-hashes the original and tells you it is untouched.
+
+### The AI pass, and the key
+
+Above the transcript is a box: say what should be cut in your own words, press
+*Find cuts for me*, and the suggestions arrive as ordinary cuts he can hear,
+keep or undo one at a time. Nothing is applied behind his back.
+
+It needs an Anthropic API key. **He never has to touch a file or a Terminal
+for this.** Click the gear, paste the key, press Save — the app checks it
+there and then and says in plain words whether it worked. The key goes into
+the Mac's Keychain, encrypted alongside every other password on the machine;
+it is never written into the project, never shown again (only its last four
+characters, so two keys can be told apart) and never passed on a command line
+where another program could see it.
+
+Get a key at <https://console.anthropic.com/settings/keys>; the gear's *Where
+do I get one?* button opens that page. **Using your own key is fine** — paste
+it once while setting up his Mac and he will never see it or need to know it
+exists. The spend lands on your account.
+
+The gear also picks how careful the AI should be, with the real cost for the
+open episode next to each choice:
+
+| | Per 70-minute episode | |
+|---|---|---|
+| Quick | under 1¢ | Catches obvious filler, misses subtler repeats |
+| **Recommended** | **about 11¢** | The default. Use this unless you have a reason not to |
+| Most careful | about 22¢ | Best judgement on what is worth keeping, slower |
+
+Everything else — writing out the words, cutting, playing, saving — works
+without a key and without the internet. With no key saved, the box becomes a
+*Set up the AI…* button that opens the gear, rather than hiding itself.
+
+If you would rather not use a key at all, `ANTHROPIC_API_KEY` in the
+environment and a signed-in `ant auth login` session are both picked up
+automatically; the app says so and leaves them alone rather than offering to
+change them.
+
+---
+
+## 3. Running a real episode
+
+One command does everything:
+
+```bash
+./scripts/test_episode.sh ~/Desktop/episode-12.mp3 "Remove the part about the weather and the phone ringing at the start"
+```
+
+The instructions argument is optional. The standing rules (filler words, false
+starts, retakes) always apply.
+
+It prints timings for each stage and finishes by telling you what to listen to.
+Everything lands in a folder called `episode-12.podcut/` next to this one:
+
+```
+episode-12.podcut/
+  original.mp3          the copy, read-only, never modified
+  project.json          metadata and the sha256 of the original
+  transcript.json       word-level timestamps; immutable
+  instructions.txt      what you asked for this episode
+  edl.json              the cuts — the only file that changes
+  rejections.json       every proposed cut that was refused, and why
+  exports/
+    episode.mp3         the edited episode
+    joins.mp3           every join, for listening to (see below)
+```
+
+### The step that actually matters
+
+`exports/joins.mp3` is a montage of **every join in the episode**, each
+preceded by a beep and surrounded by 1.5 seconds of context. Listening to that
+file takes a couple of minutes instead of 45, and it is the acceptance test
+from the PRD: *count the seams you can hear.* The target is fewer than 1 in 20.
+
+If joins sound clipped or rushed, give the words more room:
+
+```bash
+.venv/bin/podcut render episode-12.podcut --tail-ms 90 --lead-in-ms 60 --joins
+```
+
+If joins click, lengthen the crossfade:
+
+```bash
+.venv/bin/podcut render episode-12.podcut --crossfade-ms 25 --joins
+```
+
+Once a setting is right, put it in `.env` so it sticks for the command
+line; the window keeps its own settings under the gear.
+
+---
+
+## 4. The commands
+
+```
+podcut doctor                     check this machine is ready
+podcut run EPISODE.mp3            everything, in one go
+podcut transcribe EPISODE.mp3     just transcribe, into a project folder
+podcut suggest PROJECT -i "..."   just the AI pass
+podcut report PROJECT -v          list what would be cut, and why
+podcut render PROJECT --joins     export the episode and the joins montage
+podcut joins PROJECT              just the joins montage
+podcut verify PROJECT             confirm the original is byte-identical
+
+podcut-app                        open the Mac window (what the .app runs)
+podcut-app "Episode name"         open it straight into one episode
+```
+
+### Scripts
+
+```
+scripts/test_episode.sh    whole pipeline on a real episode, with timings
+scripts/selftest.py        synthetic end-to-end check; no model, no API key
+scripts/join_report.py     measure every join (see section 4b)
+scripts/sweep.py           compare section 9 settings side by side
+scripts/filler_cuts.py     build an EDL from fillers with no LLM at all
+scripts/ab_test.py         blind listening test: real joins against controls
+scripts/make_mac_app.py    build ~/Applications/Podcast Editor.app
+scripts/get_diarization_models.py   the 36 MB of ONNX for speaker labels
+scripts/serve_for_review.py         the window's server on a fixed port
+```
+
+`report` is the one to read before rendering. It shows each cut with its
+timecode, reason, length and the words it removes, with `[x]` next to any cut
+that has been disabled in `edl.json`.
+
+To restore a cut from the command line, open `edl.json`, find it, and change
+`"enabled": true` to `false`, then re-run `render`. The window does exactly
+this when you click *Put this back* — same file, same field.
+
+---
+
+## 5. How the window is built
+
+```
+Podcast Editor.app
+  └── python-gui                 a signed copy of the framework's Python stub,
+                                 so macOS calls the app "Podcast Editor" and
+                                 not "Python"
+        └── podcut/app.py        pywebview window (WKWebView)
+              ├── podcut/server.py   FastAPI on 127.0.0.1, random port, in a thread
+              └── podcut/web/        the page: index.html, app.css, app.js
+```
+
+There is no browser and no URL. The window is a real Mac window; the HTTP
+server exists only because a WKWebView needs something to talk to, and it is
+bound to the loopback interface on a port the OS hands out at launch.
+
+A few decisions behind it:
+
+**The page never computes an edit.** Every editing endpoint returns the *whole*
+recomputed plan — the cuts, the removals in seconds, the resulting length, the
+undo state — so the page only ever renders what Python decided. That is what
+keeps "the AI decides what to cut, tested code decides where" true once there
+is a UI involved.
+
+**Undo lives in the core, not the page** (`podcut/history.py`). It snapshots
+the EDL around each change, so undo works the same from the window, a future
+UI, or a script.
+
+**The loudness envelope is cached** (`envelope.npz`, ~3 MB for 70 minutes).
+Every keystroke re-plans the edit, and planning needs the envelope to snap cut
+points into quiet moments. Re-deriving it each time is impossible; re-reading
+3 MB is free. If the file is missing or corrupt it is rebuilt on open — about a
+second, streamed off disk, and then cached. Only if that fails too (the source
+file has been moved) does the planner fall back to clamp-only placement:
+slightly worse joins, never a crash.
+
+**Previews decode only what they need.** Auditioning a join decodes the 1.5 s
+either side of it, not the episode, so it is instant on a 70-minute file. The
+same is true of the join montage and of the export itself (section 6): nothing
+in the app ever holds a whole episode.
+
+**Audio is served with HTTP Range support**, or the `<audio>` element could not
+seek: without it, clicking a word 50 minutes in would download 50 minutes
+first.
+
+**Failures are translated.** `friendly_error()` turns
+`Error code: 401 - {'type': 'authentication_error'...}` into "The AI key was
+rejected. Check ANTHROPIC_API_KEY and try again." The raw text stays on the job
+for debugging.
+
+---
+
+## 6. How the splicing works (PRD section 9)
+
+For each cut, in order:
+
+1. **Bounds.** Find the last kept word before the cut and the first kept word
+   after it. Every subsequent step is clamped to that range, so a cut can never
+   eat into a word being kept. This is a hard guarantee, not a heuristic.
+2. **Padding.** Keep `tail_ms` (60 ms) after the last kept word and
+   `lead_in_ms` (40 ms) before the next one. Whisper's word-end timestamps land
+   slightly early and its word-starts slightly late; this padding is what saves
+   the final consonant and the breath before the next word. In a gap too tight
+   for the full padding, both sides scale down proportionally rather than the
+   cut being refused.
+3. **Snap.** Move each cut point to the quietest moment within
+   `snap_window_ms` (±80 ms), using a 5 ms-hop RMS envelope, so the join lands
+   in silence instead of mid-vowel.
+4. **Crossfade.** An equal-power (not linear) crossfade of `crossfade_ms`
+   (15 ms) at every join. Equal power because a linear crossfade dips about
+   3 dB in the middle, which is audible on speech as a dropout.
+
+The crossfade is built out of the audio being **discarded** — the 15 ms just
+after the kept part, faded out, summed with the 15 ms just before the next kept
+part, faded in. So every sample you meant to keep survives bit-for-bit, and
+there is still a continuous fade across the seam. The cost is that each join
+adds 15 ms to the output, which the duration maths accounts for.
+
+**Silence trimming** is separate: any pause longer than `max_pause_s` (1.2 s) is
+shortened to `target_pause_s` (0.7 s) by removing the **middle** of it, which
+leaves the breath at the end of one sentence and before the next intact. Dead
+air at the very start and end is trimmed to 0.5 s.
+
+Everything here is lossless until the final encode: the source is decoded to
+float PCM once, edited, and encoded once — no intermediate file, so nothing is
+quantised on the way. Sample rate and channel count are preserved; MP3 bitrate is matched to the source and clamped to 128–192 kbps.
+`--loudnorm` runs a two-pass ffmpeg `loudnorm` to −16 LUFS.
+
+**The export never loads the episode, and never stages it.** Cuts are made in
+time order, so one forward pass over the file is enough: read the parts being
+kept, skip the parts being removed, and pipe each chunk straight into the
+encoder (`podcut/pcm.py`, `splice.render_stream`, `export.export_stream`). One
+ffmpeg invocation takes several outputs, so asking for the MP3 and the WAV
+together costs one render, not two. The audio buffers are a couple of megabytes whatever
+the episode's length — against roughly 1.6 GB for a 70-minute file held as
+float32, and more while the rendered copy existed alongside the source.
+Measured end to end on a 68-minute episode with 70 cuts, exporting to a
+loudness-normalised MP3:
+
+| | Peak memory | Time |
+|---|---|---|
+| Decode-then-splice in memory | 3.20 GB | 316 s |
+| Streamed | **0.16 GB** | 300 s |
+
+The two produced the same MP3, byte for byte. On this 8 GB Mac the first one
+pushed 2.5 GB into swap to do it.
+
+The crossfade still works, because both halves of the bridge sit inside the
+removed span and the stream hands them over in order: the tail right after the
+cut, then the head right before the next kept region.
+
+Normalising costs a second pass over the source, because `loudnorm` has to
+measure the whole episode before it can apply one gain to it. Reading the
+source again is cheaper than writing 1.2 GB of scratch WAV and reading it back
+— and it ends the one place where the pipeline quantised the audio twice, since
+the encoder now sees the float render rather than a 24-bit copy of it.
+
+There are two renderers and they agree sample for sample: `render` for audio
+already in memory (previews, the join montage) and `render_stream` for a full
+export. The self-test renders both ways and compares the files byte for byte,
+and `tests/test_stream.py` does the same across stereo, no crossfade, a
+crossfade longer than the gap it has to fit in, a cut at the very start, a cut
+running to the end, and three different chunk sizes. On the real 10-minute
+excerpt the exported WAV is byte-identical to the one the in-memory path
+produced. The MP3 is not quite: it is now encoded from the float render instead
+of from a 24-bit intermediate, so LAME makes a slightly different choice here
+and there. Measured against the lossless render, both MP3s sit at −46.3 dBFS
+RMS error — that is just MP3 at this bitrate — and they differ from each other
+at −61.9 dBFS, 15 dB below the encoder's own noise.
+
+---
+
+## 6b. What tuning on a real episode actually showed
+
+Milestone 1 exists to tune section 9 on real audio before any UI is built.
+Here is what a 10-minute excerpt of a real unedited episode (1,562 words, 9
+cuts, 18 joins) produced. The tools are `scripts/join_report.py` (measure every
+join) and `scripts/sweep.py` (compare settings without re-decoding).
+
+**Three findings changed the code.**
+
+**1. The PRD's ±80 ms snap window is too narrow.** In fluent speech there is
+often no silence within 80 ms of a word boundary — the words run together. At
+±80 ms, 22% of cut points wanted to move further than allowed and one join in
+18 exceeded any sample step present in the source. At **±250 ms, none did**,
+and cut points landed markedly quieter. The default is now 250 ms. It is safe
+at any width because every cut point is clamped to the neighbouring kept words
+(`cut_bounds`), so a wider window can never clip speech.
+
+**2. Silence trims were never snapped — and they were the worst joins in the
+file.** Word cuts were snapped to a quiet point; pause trims were computed from
+word timestamps alone and spliced blindly. A "pause" in real speech is not
+digital silence: it holds breath, room tone and the tail of the last word. The
+two worst joins in the episode were both pause trims. Snapping them the same
+way as word cuts took the worst join from 1.61× to 0.53×.
+
+**3. A wider snap window used to skip more cuts.** Snapping moves the start
+later and the end earlier, so a wide window could shrink a cut below the
+minimum and it was dropped — meaning a *better* setting produced *fewer* edits.
+It now falls back to the unsnapped points: a cut at a slightly louder point
+beats no cut at all, because a skipped cut makes the exported audio disagree
+with what the EDL and the review screen say is being removed.
+
+**Measured result after all three fixes**, on that episode:
+
+| | ±80 ms (PRD) | ±250 ms (now) |
+| --- | --- | --- |
+| worst step at a join | 1.36× | **0.53×** |
+| joins exceeding anything in the source | 1 of 18 | **0 of 18** |
+| cut-point loudness (median percentile) | 24.9 | **16.1** |
+| snap hitting its limit | 22% | **6%** |
+| cuts skipped | 0 | **0** |
+
+"Worst step" is the largest sample-to-sample jump at any seam, measured against
+the source's own 99.9th-percentile jump. Below 1.0 means no seam is more abrupt
+than something the recording already contains — the objective proxy for "no
+clicks". The subjective test is still the real one: listen to
+`exports/joins.mp3`.
+
+**One finding did not change the code, but changes the plan.** That speaker
+used exactly **one** filler word in ten minutes. The PRD assumes filler removal
+is the main win; for this speaker it is worth about half a second. The value is
+instead in instruction-driven cuts ("remove the part about the weather") and in
+silence trimming, which accounted for 9 of the 18 joins and most of the 18
+seconds saved. Worth confirming across a few more episodes before weighting the
+standing rules toward filler removal.
+
+**And one warning about heuristics.** `scripts/filler_cuts.py` originally
+treated any doubled word as a stumble. On the real episode it proposed cutting
+`"Wait, wait, wait, wait, wait, wait"` — emphatic speech, not a stumble, and
+cutting it would change what the speaker is recorded as saying. It now leaves
+runs of three or more alone. That trade is deliberate and it is lossy in the
+other direction too: `"you're you're you're"` is a genuine stumble and is now
+also left in. Telling emphasis from stumbling needs context a word list does
+not have, which is the clearest argument in this whole exercise for the LLM
+pass earning its cost.
+
+---
+
+## 7. How the AI pass works (PRD section 8)
+
+The transcript is chunked into ~3,000-word windows with a 200-word overlap. Each
+window is sent as numbered words:
+
+```
+[1023] so [1024] um [1025] what [1026] I [1027] wanted
+```
+
+together with the standing rules and your episode instructions. The model
+answers through a forced tool call, so the shape is enforced by the API rather
+than by parsing prose:
+
+```json
+{"cuts": [{"start_word_id": 1024, "end_word_id": 1024,
+           "reason": "filler", "note": "filler 'um'"}]}
+```
+
+Then — and this is the important part — **nothing the model says is trusted**.
+Every proposed cut goes through `validate_cuts`, which rejects any cut that:
+
+- names a word id the transcript does not have (the classic failure: the model
+  extrapolating ids it was never shown),
+- runs backwards,
+- carries a reason outside `filler | retake | instruction | other`,
+- overlaps a cut already accepted,
+- is longer than `PODCUT_MAX_CUT_SECONDS` (180 s) **unless** its reason is
+  `instruction`, since "remove the part about the weather" legitimately removes
+  minutes.
+
+Rejections are written to `rejections.json` with a code and an explanation,
+never silently dropped. A malformed response is handed back to the model with
+the specific error, up to 2 retries, then logged and skipped. One bad cut in a
+batch never discards the good ones.
+
+Duplicate proposals from the overlapping windows are merged, and so are
+adjacent cuts, so cutting two neighbouring filler words produces **one** join
+rather than two.
+
+The standing rules live in `podcut/config.py` as `DEFAULT_STANDING_RULES`, or
+point `PODCUT_STANDING_RULES_FILE` at a text file. They already include a rule
+about Hebrew words — see below.
+
+---
+
+## 8. Decisions I made, and where they differ from the PRD
+
+Four things are worth your attention.
+
+**Language: English with Hebrew mixed in.** Transcription runs with
+`language=en` on a **multilingual** model. Hebrew words will come back
+transliterated or approximated. That is fine for this tool, because the
+splicer only needs the *timing* of each word, and your dad will recognise his
+own words in the review screen. It does mean the AI pass must not treat an
+odd-looking word as a transcription error, so there is an explicit standing
+rule telling it to leave unrecognised words alone. Do **not** switch to an
+`.en` model (`medium.en`, `distil-large-v3`): they are English-only and will
+mangle the Hebrew far worse. Put recurring Hebrew words and guest names in
+`PODCUT_INITIAL_PROMPT` and Whisper will spell them better.
+
+**WhisperX is not used; faster-whisper's native word timestamps are.** The PRD
+specifies WhisperX with forced alignment. I did not ship it, for two reasons:
+WhisperX pulls in torch and pyannote, which is a heavy install on a machine
+that is supposed to be set up by a non-expert; and the RMS snap in step 3 above
+is the real defence against timestamp jitter, since it fixes a cut point landing
+40 ms off far more cheaply than re-aligning the whole transcript. The
+transcriber is a pluggable backend, so an alignment pass can be added as a
+post-step without touching anything else. **Tune section 9 on a real episode
+first** — if joins are still audible after padding and snapping are dialled in,
+that is the evidence that alignment is needed, and it goes in then.
+
+**Transcription on the CPU does not hit the under-10-minutes target; the GPU
+does.** This subsection is the CPU search, kept because it is what led to the
+GPU backend below, which is now the default and does hit the target. Measured
+on an M1 with `medium`, `cpu`, `int8`, on a real 10-minute excerpt: **2.5x
+realtime**, so a 45-minute episode takes about 18 minutes and a 70-minute one
+about 28.
+
+I went looking for the speed-up and most of the obvious candidates do not
+exist. Measured on the same machine and audio:
+
+| | xRT | 70-min episode | words shared with the default | median boundary drift |
+| --- | --- | --- | --- | --- |
+| `medium`, beam 5 *(default)* | 2.5 | 28 min | — | — |
+| `medium`, beam 1 | 3.6 | 20 min | 92% | 20 ms |
+| `distil-large-v3.5`, beam 1 | 5.7 | 12 min | 91% | 100 ms |
+| `small`, beam 1 | 10.2 | 7 min | 90% | 140 ms |
+| `large-v3-turbo`, beam 1 | 3.3 | 21 min | — | — |
+| `medium`, beam 1, batched | 3.3 | 21 min | — | — |
+
+Two of those deserve comment. **`large-v3-turbo` is not faster here**, despite
+being the obvious candidate: its decoder is tiny but its encoder is large-v3's,
+and on a CPU the encoder is the bill. (On the GPU that reverses completely and
+it becomes the fastest thing measured — see the whisper.cpp subsection below.
+"Not faster" was true of the CPU and only of the CPU, and reading it as a fact
+about the model cost this project several weeks of 28-minute transcriptions.) **Batched inference does not help
+either** — it is a GPU optimisation; on CPU the cores are already saturated by
+one stream.
+
+What *did* help was free: **use the performance cores and only those.** With
+all eight cores the same job ran at 2.0x against 3.7x on the four fast ones —
+the fast cores end up waiting on the slow ones at every layer boundary.
+CTranslate2's default is 4 threads whatever the machine, so podcut now detects
+the performance-core count (`sysctl hw.perflevel0.physicalcpu`) and passes it.
+No effect on this M1, which has exactly four; a real gain on an M3 Pro, which
+has six.
+
+Everything else is a trade, and the drift column is why the defaults did not
+move — but not for the reason I expected. Cut points are built from word
+boundaries, so a boundary landing 140 ms late ought to be a cut landing 140 ms
+late. It mostly is not, because the snap to the quietest moment within ±250 ms
+rescues it. I re-applied the same nine cuts to each transcript (matched by
+time, not by word id) and measured the joins:
+
+| | cut landed at | loudest cut point | worst step at a seam |
+| --- | --- | --- | --- |
+| `medium`, beam 5 *(default)* | 15th %ile | 82nd %ile | 0.53x |
+| `medium`, beam 1 | 10th %ile | 82nd %ile | 0.53x |
+| `small`, beam 1 | 15th %ile | 88th %ile | **0.97x** |
+
+"Cut landed at" is where the cut point sits in the episode's own loudness
+distribution — low means it found silence. "Worst step" is the biggest
+sample-to-sample jump at any seam, against the source's own 99.9th percentile;
+above 1.0 is a discontinuity the source never had, which is a click.
+
+So snapping does its job: `small`'s cut points land in silence just as reliably
+as the default's. What it costs is headroom — the worst seam goes from 0.53x to
+0.97x, still inside bounds but with half the margin gone. On this episode that
+is inaudible; on an episode with less silence to snap into it is where clicks
+would start.
+
+Beam 1 is a different case: its joins are indistinguishable from the default's
+(0.53x, same worst cut point). The reason it is not the default is the other
+column — it changes 8% of the words, and the transcript is the thing he reads
+and edits. Saving 8 of 28 minutes is not worth a worse transcript.
+
+So `medium`/beam 5 stays the CPU backend's default, and the faster CPU options
+are one environment variable away:
+
+```bash
+PODCUT_WHISPER_MODEL=small podcut transcribe episode.m4a    # 7 min, rougher seams
+PODCUT_BEAM_SIZE=1 podcut transcribe episode.m4a            # 20 min
+PODCUT_CPU_THREADS=6 podcut transcribe episode.m4a          # if you know better
+```
+
+Since the wait is real either way, the window now says how long is left
+("transcribing 4:32 — about 18 minutes left"), extrapolated from the rate so
+far. A twenty-minute wait you can see the end of is a different thing from a
+twenty-minute wait that might be a hang.
+
+CTranslate2 also has an experimental Metal backend (`PODCUT_DEVICE=mps`), but
+it only supports `float32` — four times the memory traffic of `int8` — and
+measured on that M1 it was **slower**, at 1.0x realtime. So CPU is the default.
+It is worth re-measuring on an M2/M3/M4, where the GPU is much stronger
+relative to the CPU; `podcut doctor` and the transcribe output both print which
+device and compute type were actually used.
+
+**whisper.cpp with Metal and `large-v3-turbo` is the default, and it wins on
+both counts at once.** This started as the one route left that might halve
+transcription. It does better than that, and the version of it that is now the
+default was nearly thrown away on the strength of a measurement that turned
+out to be about the model, not the backend. All of these are the same
+10-minute excerpt on the same M1:
+
+| backend and model | speed | a 70-minute episode | words | repetitions kept | worst seam step |
+|---|---|---|---|---|---|
+| faster-whisper `medium`, beam 5 | 2.47x | 28.3 min | 1562 | 9 | 0.30 |
+| whisper.cpp `medium`, beam 5 (Metal) | 5.66x | 12.4 min | 1495 | 9 | 0.37 |
+| whisper.cpp `medium`, greedy (Metal) | 5.90x | 11.9 min | 1487 | — | 0.37 |
+| **whisper.cpp `large-v3-turbo`, beam 5 (Metal)** *(default)* | **7.80x** | **9.0 min** | **1699** | **38** | **0.33** |
+
+Three things to read out of that table.
+
+**The speed target is met.** 9.0 minutes for a 70-minute episode, against the
+PRD's under-10. It is 3.1x the CPU default. Beam search costs almost nothing
+on the GPU, so there is no reason to drop to greedy, and the model loads in
+1.2s once the weights are on disk.
+
+**The faithfulness went the right way too, which is the surprising part.**
+`large-v3-turbo` writes down **38 immediate word repetitions where
+faster-whisper/`medium` found 9** — four times as many — plus 40 fillers
+against 1, and 1699 words against 1562 (170 words a minute of transcript
+against 156). More words, and the extra ones are the stutters:
+
+The same three seconds of the same recording, through each of them:
+
+```
+faster-whisper medium:      ... in the guitar case and and greet the
+                            Individual and this is who he was ...
+whisper.cpp medium:         ... in the guitar case and greet the individual.
+                            And this is who he was.
+whisper.cpp large-v3-turbo: ... in the guitar case and and greet the
+                            individual and this is who he was ...
+```
+
+The middle one reads better. It reads better because the stutter is gone --
+and the stutter is the thing the app is for.
+
+I checked those 38 against the obvious failure mode, because large models do
+get stuck in repetition loops and a loop would look exactly like a stutter to
+a counter. They are real: 38 are plain doublings surrounded by normal speech
+("he he went to Poland", "and and greet the individual", "i i think", "um
+um"), only 5 are runs of three or more (and `medium` had three of those too,
+including a `wait` seven long), and no stretch of audio went missing — the
+longest wordless gap in the whole excerpt is 0.8s. A loop eats audio; this
+did not.
+
+**Why whisper.cpp was kept off the default for a while, and why that was
+right at the time.** Measured with `medium`, whisper.cpp tidied the speech
+up: 9 immediate repetitions against faster-whisper's 19 on the same audio,
+and it punctuated and capitalised while it was at it. This app exists to cut
+false starts, and **the AI pass cannot propose cutting a stutter it cannot
+see**, so a transcript that silently cleans up the speech is the one kind of
+inaccuracy that costs this project its main feature. The slower backend stayed
+the default on that evidence. The evidence was sound and the conclusion was
+wrong, because the tidying was `medium`'s doing and not the backend's — and
+the test that would have separated the two was simply not run until later.
+`podcut/config.py` carries that story next to the default so nobody re-derives
+it.
+
+The CPU backend stays as the fallback for a Mac with no usable GPU:
+
+```bash
+PODCUT_ASR_BACKEND=faster-whisper
+```
+
+Choosing a backend chooses its weights, because one name does not suit both:
+`large-v3-turbo` is the fastest option on the GPU and one of the slowest on a
+CPU (21 min/70m, measured above). So that variable alone switches the model
+back to `medium`; `PODCUT_WHISPER_MODEL` still overrides if you want otherwise.
+`podcut doctor` prints which backend and which weights are actually in use,
+and treats only the configured one as required.
+
+**The costs, honestly.** The weights are 1.51 GB in ggml format, downloaded
+once by the installer (`--cpu-model` additionally fetches the CPU fallback's
+1.5 GB as insurance). whisper.cpp's word timestamps are coarser than
+faster-whisper's — 100% of its word-to-word gaps are exactly zero against 90%
+— and the cuts land at the 39th loudness percentile against the 22nd. Both are
+the same coarseness showing up twice, and neither reaches the thing that would
+matter: the worst seam step is 0.33 against 0.30, where 1.0 is the level at
+which the splice would have created a click the source never had. The
+envelope snap absorbs the rest. Nine of nine saved cuts re-apply to the new
+transcript (two matched only after punctuation was ignored — turbo writes
+`uh` where faster-whisper wrote `uh,`).
+
+On a CUDA box, set `PODCUT_DEVICE=cuda` and `PODCUT_COMPUTE_TYPE=float16` and
+the PRD's target is comfortable.
+
+**Speaker labels are here, and this is what they cost.** The show has guests,
+so the transcript says who is talking. Three things are worth knowing.
+
+*The obvious library is the wrong one.* `pyannote.audio` needs a Hugging Face
+account, a token, and accepting gated terms on two models, and it pulls in
+torch — about 2.5 GB. That undoes the one-command install. `sherpa-onnx` runs
+the same pyannote segmentation model exported to ONNX, plus a WeSpeaker
+embedding model: **36 MB, no token, no torch**. `scripts/get_diarization_models.py`
+fetches both and refuses anything whose SHA-256 does not match.
+
+*The speaker count has to be pinned down, not guessed.* sherpa-onnx's own
+example uses a clustering threshold of 0.5. On the real excerpt that found
+**fourteen** speakers in a two-person interview:
+
+| clustering | speakers found | how the time divides |
+|---|---|---|
+| threshold 0.5 (the example's) | 14 | 23%, 16%, 13%, 13%, 8%, … |
+| threshold 0.7 | 5 | 38%, 23%, 20%, 15%, 5% |
+| **threshold 0.9 (the default here)** | **2** | **52%, 48%** |
+| told there are exactly 2 | 2 | 52%, 48% — turn for turn identical |
+
+So 0.9 is the default, and `PODCUT_SPEAKERS=2` is there for an episode where
+he knows the number and wants it fixed.
+
+*The handovers are the hard part, and whisper is the reason.* The model says
+who is talking to within a few hundred milliseconds, which is not good enough
+to land between two words — so a sentence would come out split as "whether it
+was pre" from one voice and "-concert" from the other. The fix is the same one
+the cut points use: snap to a boundary that means something. Except there is
+almost nothing to snap to, which took measuring to find out:
+
+```
+1562 words in the excerpt. Gaps between consecutive words:
+  exactly 0ms:  1411   (90%)
+  over  100ms:   114   (7%)
+  over  400ms:    49   (3%)
+```
+
+**Whisper gives words contiguous times inside a sentence.** It does not mark
+the pauses between them, so nine tenths of the word boundaries are not
+boundaries at all. What it does mark is where each sentence starts. Snapping
+each handover to the nearest sentence start within 1.2s:
+
+| | handovers landing at a sentence start |
+|---|---|
+| straight from the model | 8 of 36 |
+| snapped | **20 of 36** |
+
+And a sentence is only broken in two when both halves are at least four words
+(`MIN_SPLIT_WORDS`), because most label disagreements inside a sentence are
+the boundary being approximate rather than two people. Before that rule,
+"Do you think that was done primarily through the accessibility of his music
+or through / the storytelling?" came out as two speakers; after it, it is one
+question from one person.
+
+Checking for a constant offset was worth doing and found nothing: shifting
+every turn from −1s to +1s in quarter-second steps, zero is already the best
+alignment. The remaining errors are the model's own, not a clock problem.
+
+*What it costs.* 9.7x realtime on the four performance cores, so about **7
+minutes for a 70-minute episode**, on top of the 28 for transcription. It runs
+in the same import, after the words, and the progress bar says which stage it
+is in.
+
+*What it is not allowed to do.* Diarization never affects where a cut lands —
+a label is a label, and the splicing maths does not read it. A missing model,
+a corrupt one, or a crash inside onnxruntime costs the labels and nothing
+else: `transcribe_and_label` catches it and the import finishes without them.
+An episode he can edit without knowing who said what beats an import that
+failed.
+
+*Names.* The transcript stores positional labels forever — "Speaker 1" is
+whoever talks most — and the real names live in `speakers.json` beside it.
+Clicking a name in the window renames every paragraph of that voice without
+rewriting a single word of the transcript, which the data model says is
+immutable once transcribed. The names also go into the AI prompt with a talk-
+time legend, so "cut where Dave rambles" and "trim the guest's tangent" have
+something to attach to.
+
+---
+
+## 8b. Sending him a fix: the self-updater
+
+The gap this closes is not technical. If a fix means "download this,
+double-click that, and do it in the right order", it does not reach someone
+non-technical and they keep the broken version. So the app checks on launch
+and offers a button: **Version 0.2.0 is available — Update**. He clicks it,
+waits a few seconds, the window reopens, done.
+
+### Setting it up, once
+
+```bash
+.venv/bin/python scripts/make_signing_key.py
+```
+
+That writes a private key to `~/.podcast-editor-signing-key` (mode 0600) and
+prints the public half. Paste that into `PUBLIC_KEY_HEX` in
+`podcut/update.py`, set `DEFAULT_FEED_URL` in the same file to wherever
+`latest.json` will live, then build and install that version on his Mac.
+**Updates can only be accepted by a copy that already carries the key**, so
+this has to happen before the first thing you want to ship.
+
+Back the private key up offline. Losing it does not break his install, but it
+does mean no further updates can be published to it.
+
+### Publishing one
+
+```bash
+.venv/bin/python scripts/make_release.py
+```
+
+```bash
+.venv/bin/python scripts/publish_update.py --url https://…/PodcastEditor-0.2.0.zip --notes "Import is three times faster."
+```
+
+Then two uploads to any static host — a GitHub release works and costs
+nothing: the zip at exactly that `--url`, then `dist/latest.json` at the feed
+URL. **In that order**: the moment `latest.json` is readable, every installed
+copy offers the update and goes looking for the zip.
+
+`publish_update.py` verifies its own output with the same code the app uses,
+and refuses if the key it signed with is not the key baked into the build —
+which is the mistake that would otherwise only surface on his Mac.
+
+### Why it is signed rather than just fetched over HTTPS
+
+This is the one piece of the project that downloads something and then runs
+it. HTTPS proves you are talking to the host; it says nothing about whether
+the host is still yours. A hijacked hosting account, a stolen GitHub token or
+a misconfigured bucket would otherwise be enough to put arbitrary code on his
+Mac, under an app he trusts, that starts itself.
+
+So every update carries an Ed25519 signature made by a key that never touches
+the host. The manifest names the zip's SHA-256 and the signature covers the
+manifest, which means the zip can come from anywhere and still cannot be
+swapped. Whoever controls the server gets to serve bytes. They do not get to
+install them.
+
+Rehearsed rather than asserted: a same-length bit-flip in the published zip is
+refused with "the file that arrived is not the one that was published", and a
+zip signed by a different key is refused outright — both against a real
+installed copy, both leaving it on the old version.
+
+### What an update may and may not do
+
+| | |
+|---|---|
+| Replaces | `podcut`, `scripts`, `tests`, the installer, `pyproject.toml`, `requirements.lock`, the docs |
+| Never touches | `.venv`, the models, his episodes, `speakers.json`, `.env`, the API key |
+| Refuses | a changed `requirements.lock` — it would be installing dependencies for the interpreter it is running on |
+| Refuses | a source checkout, which it would replace with a release zip |
+| Rolls back | any failure mid-swap, path by path, before raising |
+
+`REPLACEABLE` in `podcut/update.py` is an allow-list for the same reason
+`make_release.py`'s is: the failure mode of a deny-list here is losing his
+episodes.
+
+For a version that genuinely needs the installer — a new dependency, a newer
+Python — publish with `--needs-installer`. The app then tells him a new
+version exists and that it needs a hand, instead of half-applying it.
+
+### Switching it off
+
+`PODCUT_UPDATE_ENABLED=0`. `podcut doctor` prints which feed and key are in
+use, which is the first thing to check when "he never sees the button".
+
+---
+
+## 9. When something goes wrong
+
+### The window
+
+**"Podcast Editor" is not in ~/Applications** — run
+`.venv/bin/python scripts/make_mac_app.py` again, with the same Python you
+installed into.
+
+**It bounces in the Dock and quits** — almost always a moved project folder or
+a recreated virtual environment: the app points at where the code was. Rebuild
+it. To see the actual error, run the launcher from a Terminal:
+`"$HOME/Applications/Podcast Editor.app/Contents/MacOS/launch"`.
+
+**The window is blank** — the engine did not start. Run `podcut doctor`.
+
+**It says ffmpeg is not installed** — section 1, and then rebuild the app so
+it picks up the new PATH.
+
+### Everything else
+
+
+**`ffmpeg MISSING`** — `brew install ffmpeg`, then re-run `podcut doctor`.
+
+**`Anthropic key: none`** — not a problem unless you want AI suggestions.
+Add one through the gear in the window; `.env` and an exported
+`ANTHROPIC_API_KEY` also work, for the command line.
+
+**"That key was not accepted"** — the key was truncated when copied, or it
+belongs to a different account. Keys are one long line starting `sk-ant-`.
+The gear's *Test it* button re-checks the saved one without re-pasting.
+
+**First run is slow and seems stuck** — the first transcription downloads the
+Whisper model (1.51 GB for `large-v3-turbo`). The installer normally does this
+in advance; it is cached either way.
+
+**"transcription produced no words"** — the recording may be very quiet. Try
+`PODCUT_VAD_FILTER=0`.
+
+**Joins sound clipped** — raise `--tail-ms` and `--lead-in-ms` (try 90 and 60).
+
+**Joins click** — raise `--crossfade-ms` (try 25).
+
+**Pauses sound unnatural** — raise `--target-pause-s`, or turn it off entirely
+with `--no-trim-silence`.
+
+**The AI cut something it should not have** — that is a prompt problem, not a
+splicing one. Edit `DEFAULT_STANDING_RULES` in `podcut/config.py`, or point
+`PODCUT_STANDING_RULES_FILE` at your own file. Disable the cut in `edl.json`
+and re-render in the meantime.
+
+**Any error, with the full traceback** — `PODCUT_TRACEBACK=1` in front of the
+command.
+
+---
+
+## 10. Tests
+
+```bash
+.venv/bin/python -m pytest -q
+```
+
+354 tests, no network and no real audio files needed (some synthesise a short
+WAV and need ffmpeg). The two areas the PRD asked for are covered in depth:
+
+- `tests/test_cutpoints.py` — EDL → cut-point conversion: padding, the
+  tight-gap scaling case, snapping, the guarantee that snapping never crosses
+  into a kept word, cut merging, silence trimming, interval algebra, and that
+  the duration shown matches the samples produced.
+- `tests/test_llm_validation.py` — LLM output validation: unknown and
+  malformed word ids, reversed ranges, bad reasons, overlaps, duplicates, the
+  length ceiling and its `instruction` exemption, reading the tool call,
+  chunking with overlap, and the retry-on-schema-error loop against a fake
+  client.
+
+Plus:
+
+- `tests/test_splice.py` — kept audio survives verbatim, the crossfade is
+  equal-power, a join introduces no discontinuity, stereo, and the duration
+  shown matches the samples produced.
+- `tests/test_pipeline.py` — transcript + EDL → rendered samples end to end,
+  including the PRD's acceptance criteria that restoring a cut re-exports the
+  right audio and that the original is never modified.
+- `tests/test_edl.py` — merging, enable/disable, JSON round-trips.
+- `tests/test_history.py` — undo and redo: that a manual cut absorbs the cuts
+  it overlaps, that re-running the AI keeps the user's own cuts, and that every
+  change is undoable with a label the window can show.
+- `tests/test_stream.py` — the streaming export: that it produces the same
+  audio as the in-memory renderer (mono and stereo, with and without a
+  crossfade, with a crossfade longer than the gap, cutting at the very start
+  and through to the end), that the chunk size cannot change the output, that
+  the envelope is identical however the audio is chunked, that the reader
+  refuses to rewind, that a truncated decode is reported rather than silently
+  shortening the episode, and that closing early — which every export with a
+  cut near the end does — is not treated as a failure. Then the export on top
+  of it: that every requested file comes out of a single render, that the WAV
+  deliverable is the render byte for byte, that normalising lands within 1 dB
+  of the target loudness, that a failed measurement falls back to a one-pass
+  filter rather than skipping normalisation, and that nothing is left in the
+  exports folder but the files he asked for.
+- `tests/test_server.py` also covers the waiting: that the time-left estimate
+  says nothing until it has enough to go on, and reads like a sentence when it
+  does.
+- `tests/test_diarize.py` — speaker labelling, all of it without a model or an
+  audio file, because the part that can go wrong is arithmetic: which voice
+  owns a word that straddles a handover or that no turn covers, numbering the
+  voices by talk time so "Speaker 1" is the same person every time, that a
+  sentence holding a real handover is split while a few stray words are not,
+  that a split sentence's halves are timed from their own words, that a
+  handover is moved to a nearby sentence start but not dragged to a distant
+  one, that a sentence split evenly keeps the voice that began it, that
+  labelling never moves a word or changes its time, and that a missing model
+  degrades to no labels rather than a failed import — including that a
+  missing model, a crash inside onnxruntime, and labelling turned off each
+  leave the transcript itself untouched, because nine minutes of transcription
+  must not be thrown away over a 36 MB model that would not load.
+- `tests/test_server.py` also covers naming the voices: that they are listed
+  most talkative first, that naming one leaves the others alone, that an empty
+  name puts the label back, that a name is capped rather than refused, and
+  that renaming does not touch the transcript file at all.
+- `tests/test_llm_validation.py` also covers the speaker legend: that the
+  prompt says who talks how much, that one voice needs no legend, and that a
+  name he gave reaches the model both in the legend and on every line.
+- `tests/test_whispercpp.py` — the whisper.cpp backend's own arithmetic,
+  without the 1.5 GB of weights. That backend returns one piece per word and
+  no sentence structure at all, so the paragraph grouping faster-whisper gives
+  for free is rebuilt here: a paragraph ends at punctuation, at a pause over
+  0.8s, or at 22 words; a full stop inside quotes still ends it; every word
+  lands in exactly one paragraph; and paragraphs are timed from their own
+  words. Including the known limit, written down rather than pretended away:
+  "Mr." ends a paragraph, which is ugly and harmless.
+- `tests/test_server.py` also covers the file picker: that what the Open
+  dialog offers, what the drop zone takes and what the import endpoint accepts
+  are one list — dragging in a .mov used to work while the dialog greyed it
+  out.
+- `tests/test_update.py` — the self-updater, which is the one place here that
+  installs code, so most of the file is about refusal rather than success: an
+  update signed by the wrong key, a manifest edited after signing, a zip that
+  does not match its hash (a same-length bit-flip, so the hash is what catches
+  it and not the size check), a zip that writes outside its folder, a symlink
+  farm, a zip bomb, a signed manifest whose contents are a different version,
+  a changed `requirements.lock`, http instead of https, and a source checkout.
+  Plus what it must leave alone — his episodes, his `.env`, the virtual
+  environment — and that a failure halfway through the swap puts everything
+  back. Every test makes its own key pair, so nothing can pass by reusing a
+  signature.
+- `tests/test_credentials.py` — the API key: that a malformed key is refused
+  before it is stored, that the fallback file is created `0600` before anything
+  is written to it, that the hint is only ever the last four characters, and
+  that neither the key nor its source leaks through the API.
+- `tests/test_server.py` — the local API: that every editing endpoint returns
+  the whole recomputed plan, that cuts survive a restart, that HTTP Range works
+  (open-ended, suffix and past-the-end), that previews leave no temporary files
+  behind, that project names cannot escape the projects folder, that a missing
+  envelope is rebuilt and cached on open while a corrupt one plus a missing
+  source still opens the window, that a failing job reports a sentence and
+  keeps the raw text, and that the page and its assets are served.
+
+Dependencies are pinned exactly in `requirements.lock`; `pyproject.toml` holds
+the compatible ranges.
+
+One dependency note worth knowing: faster-whisper decodes audio through PyAV,
+and its `av.open(..., metadata_errors=...)` call is broken on PyAV 15 and
+later. Rather than pin an old PyAV, podcut decodes the audio itself with
+ffmpeg and hands faster-whisper a numpy array, which skips that code path
+entirely. One audio path for the whole project, and no version coupling.
+
+---
+
+## 11. What is next
+
+Known limits, in the order I would fix them:
+
+- **Some handovers are a sentence out.** Speaker labels are in and correct
+  about how many voices there are and roughly who is who, but 16 of 36
+  handovers on the real excerpt do not land on a sentence boundary, and a few
+  attach a question to the person who answered it. Section 8 has the numbers
+  and why the obvious fixes do not apply. Nothing downstream depends on them,
+  so this is a readability limit, not a correctness one.
+- **Import is the slow step, but it now meets the target.** About 9 minutes to
+  transcribe a 70-minute episode on the GPU and 7 more to label the voices.
+  That is down from 28 + 7: whisper.cpp with `large-v3-turbo` is both 3.1x
+  faster than the old CPU default and more faithful to the stutters (section 8
+  has the numbers). Labelling can be turned off with `PODCUT_DIARIZE=0` to get
+  the other 7 minutes back, at the cost of "who said this" on each paragraph.
+- **The AI pass is unexercised on real audio.** There is no API key here, so it
+  has only ever run against a fake client in the tests. The validation layer is
+  tested hard (52 tests), but the prompt itself has never met a real episode.
+
+The one question the PRD left open — **should the AI run automatically on
+import, or only when he asks?** — is settled: it stays a button. Nothing
+happens to an episode until he presses something, which is also what makes the
+first few episodes legible: he watches it propose cuts and chooses to accept
+them, rather than opening a file that has already been edited for him.
+
+So the import flow is: drop in the episode → it transcribes → the transcript
+appears with nothing cut → *Suggest cuts* when he wants them. Anyone changing
+this later should know it is a decision, not an omission.
