@@ -1006,6 +1006,20 @@ another host means rewriting that one file.
 
 ### Setting it up
 
+Four commands, from a clone of this repo. The first two are one-time per
+machine:
+
+```bash
+python3.12 -m venv .venv && .venv/bin/pip install modal
+```
+
+```bash
+.venv/bin/modal setup
+```
+
+That opens a browser to create or sign in to a Modal account and writes a
+token to `~/.modal.toml`. Nothing else here needs an account.
+
 ```bash
 python3.12 scripts/set_passphrase.py
 ```
@@ -1021,16 +1035,24 @@ below. The passphrase itself is never stored or written anywhere, so keep it
 in a password manager; it cannot be recovered from the hash.
 
 ```bash
-modal secret create podcast-editor PODCUT_PASSPHRASE_HASH='scrypt$...'
+.venv/bin/modal secret create podcast-editor PODCUT_PASSPHRASE_HASH='scrypt$...'
 ```
 
 ```bash
-modal deploy deploy/modal_app.py
+.venv/bin/modal deploy deploy/modal_app.py
 ```
 
 That prints the URL. Send him the URL and the passphrase, by different
 routes if you are being careful. Add `ANTHROPIC_API_KEY` to the same secret
 if you want the AI pass available without him pasting a key.
+
+**How far this has been rehearsed.** From a clean clone with no Modal
+account: the passphrase script runs on a bare `python3.12`, `modal` 1.7.0
+installs, and `modal deploy deploy/modal_app.py` loads the file and registers
+both functions before stopping at `Token missing`. So the remaining unknowns
+are the ones only an account can answer — cold-start time, whether `L4` is
+the right GPU, and how the per-response `volume.commit()` behaves under
+concurrent requests.
 
 ### The door
 
