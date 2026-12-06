@@ -59,8 +59,29 @@ WORDS = (
 ).split()
 
 
+# Six words from this list is 38 bits. That number has to carry the whole
+# defence, because the sign-in lockout cannot be relied on in a hosted
+# deployment: the web container autoscales, and each new one starts with a
+# fresh failure count, so an attacker who sends load gets more budget rather
+# than less. At the measured ~16 scrypt verifications a second per container,
+# 38 bits is centuries; four words was 18 days.
+SUGGESTED_WORDS = 6
+
+# A hand-written passphrase gets a floor instead. Not equivalent to the
+# suggestion -- 12 characters of someone's own choosing is far less than 38
+# bits -- but it rules out the handful that would fall immediately.
+MINIMUM_LENGTH = 12
+
+
 def suggest() -> str:
-    return "-".join(secrets.choice(WORDS) for _ in range(4))
+    # Without replacement: a repeated word costs entropy and, on the one line
+    # someone is most likely to copy, reads as a bug.
+    picked: list[str] = []
+    while len(picked) < SUGGESTED_WORDS:
+        word = secrets.choice(WORDS)
+        if word not in picked:
+            picked.append(word)
+    return "-".join(picked)
 
 
 def main() -> int:
@@ -70,8 +91,13 @@ def main() -> int:
     print()
 
     first = getpass.getpass("Passphrase (not shown): ")
-    if len(first) < 8:
-        print("\nToo short -- at least 8 characters.", file=sys.stderr)
+    if len(first) < MINIMUM_LENGTH:
+        print(
+            f"\nToo short -- at least {MINIMUM_LENGTH} characters."
+            "\nOr press ctrl-c and use the suggestion above, which is stronger"
+            "\nthan anything of that length you would make up.",
+            file=sys.stderr,
+        )
         return 1
     if first != getpass.getpass("Again: "):
         print("\nThose did not match.", file=sys.stderr)

@@ -151,25 +151,86 @@ class Auth:
         return (now or time.time()) < expires
 
 
-class Attempts:
-    """Counts failed sign-ins and locks out for a while. One process, one user."""
+class MemoryCounter:
+    """Failure count in this process, which is all a local run has or needs."""
 
-    def __init__(self, maximum: int = MAX_ATTEMPTS, lockout: float = LOCKOUT_SECONDS):
+    def __init__(self) -> None:
+        self._failures = 0
+        self._locked_until = 0.0
+
+    def read(self) -> tuple[int, float]:
+        return self._failures, self._locked_until
+
+    def write(self, failures: int, locked_until: float) -> None:
+        self._failures = failures
+        self._locked_until = locked_until
+
+
+class Attempts:
+    """Counts failed sign-ins and locks out for a while.
+
+    The count lives behind a counter object rather than in an attribute,
+    because where it lives decides whether the lockout means anything. In one
+    process -- his Mac -- an attribute is the whole truth. On serverless it is
+    not: the web container autoscales, and a count held in one container's
+    memory starts again at zero in the next, so sending more load would buy an
+    attacker more attempts instead of fewer. A deployment that can share the
+    count passes in a counter that does; see deploy/modal_app.py.
+
+    A shared counter is read-modify-write without a lock, so two simultaneous
+    wrong guesses can both read the same number and one increment can be lost.
+    That is accepted: the cost is an occasional extra attempt before the
+    lockout bites, and the alternative -- real locking on every sign-in -- buys
+    very little when the passphrase itself is the defence that has to hold.
+    """
+
+    def __init__(
+        self,
+        maximum: int = MAX_ATTEMPTS,
+        lockout: float = LOCKOUT_SECONDS,
+        counter: object | None = None,
+    ):
         self.maximum = maximum
         self.lockout = lockout
-        self.failures = 0
-        self.locked_until = 0.0
+        self.counter = counter if counter is not None else MemoryCounter()
+
+    def _read(self) -> tuple[int, float]:
+        # A shared counter reaches over the network, and a sign-in page that
+        # breaks because the counter is unreachable is worse than one that
+        # falls back to counting locally. Failing open here is safe only
+        # because the lockout is a convenience, never the thing standing
+        # between a guesser and his audio -- the passphrase's own entropy is.
+        try:
+            failures, locked_until = self.counter.read()
+            return int(failures), float(locked_until)
+        except Exception:
+            return 0, 0.0
+
+    def _write(self, failures: int, locked_until: float) -> None:
+        try:
+            self.counter.write(failures, locked_until)
+        except Exception:
+            pass
+
+    @property
+    def failures(self) -> int:
+        return self._read()[0]
+
+    @property
+    def locked_until(self) -> float:
+        return self._read()[1]
 
     def locked_for(self, now: float | None = None) -> float:
-        remaining = self.locked_until - (now or time.time())
+        remaining = self._read()[1] - (now or time.time())
         return remaining if remaining > 0 else 0.0
 
     def record_failure(self, now: float | None = None) -> None:
-        self.failures += 1
-        if self.failures >= self.maximum:
-            self.locked_until = (now or time.time()) + self.lockout
-            self.failures = 0
+        failures, locked_until = self._read()
+        failures += 1
+        if failures >= self.maximum:
+            self._write(0, (now or time.time()) + self.lockout)
+        else:
+            self._write(failures, locked_until)
 
     def record_success(self) -> None:
-        self.failures = 0
-        self.locked_until = 0.0
+        self._write(0, 0.0)

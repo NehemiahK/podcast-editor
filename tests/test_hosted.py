@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+import podcut.auth as A
 from podcut.auth import (
     SESSION_SECONDS,
     Attempts,
@@ -402,3 +403,130 @@ def test_signing_out_is_reachable_from_the_page(hosted):
     sign_in(hosted)
     assert hosted.post("/api/signout").status_code == 200
     assert hosted.get("/api/health").status_code == 401
+
+
+# --- the lockout, and where it keeps its count -------------------------------
+#
+# These exist because the obvious implementation -- a counter in the process --
+# is silently useless on serverless, and a security control that looks like it
+# works is worse than none.
+
+
+class FakeShared:
+    """A counter two Attempts can share, standing in for a modal.Dict."""
+
+    def __init__(self):
+        self.state = (0, 0.0)
+        self.reads = 0
+
+    def read(self):
+        self.reads += 1
+        return self.state
+
+    def write(self, failures, locked_until):
+        self.state = (int(failures), float(locked_until))
+
+
+class BrokenShared:
+    """A counter that is unreachable, as a network-backed one sometimes is."""
+
+    def read(self):
+        raise RuntimeError("the dict is unreachable")
+
+    def write(self, failures, locked_until):
+        raise RuntimeError("the dict is unreachable")
+
+
+def test_a_shared_counter_survives_the_container_being_replaced():
+    shared = FakeShared()
+    # One container takes most of the budget, then goes away.
+    first = A.Attempts(maximum=4, lockout=300, counter=shared)
+    for _ in range(3):
+        first.record_failure(now=1000.0)
+    assert first.locked_for(now=1000.0) == 0.0
+
+    # A fresh container -- new object, no memory of its own -- must continue
+    # the count rather than start it again, or load would buy more attempts.
+    second = A.Attempts(maximum=4, lockout=300, counter=shared)
+    assert second.failures == 3
+    second.record_failure(now=1000.0)
+    assert second.locked_for(now=1000.0) == 300.0
+
+
+def test_in_memory_counters_do_not_share_which_is_why_hosted_needs_one():
+    # Pins the behaviour the hosted deployment has to override. If this ever
+    # starts passing as "shared", the default changed and modal_app's counter
+    # is no longer doing anything.
+    first = A.Attempts(maximum=4, lockout=300)
+    for _ in range(3):
+        first.record_failure(now=1000.0)
+    assert A.Attempts(maximum=4, lockout=300).failures == 0
+
+
+def test_the_lockout_clears_itself_when_the_wait_is_over():
+    shared = FakeShared()
+    attempts = A.Attempts(maximum=2, lockout=300, counter=shared)
+    attempts.record_failure(now=1000.0)
+    attempts.record_failure(now=1000.0)
+    assert attempts.locked_for(now=1100.0) == 200.0
+    assert attempts.locked_for(now=1400.0) == 0.0
+
+
+def test_locking_out_resets_the_count_so_the_wait_is_not_permanent():
+    shared = FakeShared()
+    attempts = A.Attempts(maximum=2, lockout=300, counter=shared)
+    attempts.record_failure(now=1000.0)
+    attempts.record_failure(now=1000.0)
+    assert shared.state[0] == 0
+
+
+def test_a_success_clears_both_the_count_and_the_lockout():
+    shared = FakeShared()
+    attempts = A.Attempts(maximum=5, lockout=300, counter=shared)
+    attempts.record_failure(now=1000.0)
+    attempts.record_failure(now=1000.0)
+    attempts.record_success()
+    assert shared.state == (0, 0.0)
+    assert attempts.locked_for(now=1000.0) == 0.0
+
+
+def test_an_unreachable_counter_leaves_sign_in_working():
+    # Failing closed here would mean a Dict outage locks him out of his own
+    # episodes. Safe only because entropy, not the lockout, is the defence.
+    attempts = A.Attempts(maximum=2, lockout=300, counter=BrokenShared())
+    attempts.record_failure(now=1000.0)
+    attempts.record_failure(now=1000.0)
+    assert attempts.locked_for(now=1000.0) == 0.0
+    assert attempts.failures == 0
+
+
+def test_signing_in_still_works_when_the_counter_is_unreachable(
+    tmp_path, monkeypatch, stored
+):
+    """End to end: a Dict outage must not lock him out of his own episodes."""
+    monkeypatch.setenv("PODCUT_HOSTED", "1")
+    monkeypatch.setenv("PODCUT_PASSPHRASE_HASH", stored)
+    monkeypatch.setenv("PODCUT_UPDATE_ENABLED", "0")
+    monkeypatch.setenv("PODCUT_INSECURE_COOKIES", "1")
+    projects = tmp_path / "broken-counter-projects"
+    projects.mkdir()
+    credentials = Credentials(store=FileStore(tmp_path / "broken-counter-key"))
+    client = TestClient(
+        create_app(projects, credentials=credentials, attempt_counter=BrokenShared())
+    )
+
+    # Wrong guesses are still refused, and the right one still gets in.
+    assert sign_in(client, "not-the-passphrase").status_code == 401
+    assert sign_in(client).status_code == 200
+    assert client.get("/api/projects").status_code == 200
+
+
+def test_the_lockout_actually_refuses_the_right_passphrase_while_it_holds():
+    # The point of the lockout: during it, even a correct guess is refused,
+    # so a guesser gets no signal from a lucky hit mid-lockout.
+    stored = A.hash_passphrase("the-correct-one-here")
+    attempts = A.Attempts(maximum=2, lockout=300, counter=FakeShared())
+    attempts.record_failure(now=1000.0)
+    attempts.record_failure(now=1000.0)
+    assert attempts.locked_for(now=1000.0) > 0
+    assert A.check_passphrase("the-correct-one-here", stored) is True

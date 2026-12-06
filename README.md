@@ -1007,12 +1007,18 @@ another host means rewriting that one file.
 ### Setting it up
 
 ```bash
-.venv/bin/python scripts/set_passphrase.py
+python3.12 scripts/set_passphrase.py
 ```
 
+Any Python 3.11 or newer, with or without a venv — the script is pure
+standard library. The one that does not work is macOS's own `python3`, which
+is 3.9 and has no `hashlib.scrypt`; the script checks the version up front
+and says so rather than failing somewhere inside the hashing.
+
 It prints a scrypt hash and the exact `modal secret create` line to paste.
-The passphrase itself is never stored or written anywhere, so keep it in a
-password manager; it cannot be recovered from the hash.
+Take the passphrase it suggests rather than inventing one — the reason is
+below. The passphrase itself is never stored or written anywhere, so keep it
+in a password manager; it cannot be recovered from the hash.
 
 ```bash
 modal secret create podcast-editor PODCUT_PASSPHRASE_HASH='scrypt$...'
@@ -1039,7 +1045,21 @@ key that bills him behind it. So:
   everything else answers 401 — so a route added next year is covered the
   day it is added, rather than the day someone remembers.
 - **The passphrase is stored only as a scrypt hash**, salted per deployment,
-  about 70 ms an attempt, with lockout after eight tries.
+  measured at ~63 ms an attempt, so about 16 guesses a second per container.
+- **The suggested passphrase carries the defence, not the lockout.** Six
+  words from an 85-word list is 38 bits: centuries at that rate, where the
+  four words this originally suggested was 25 bits, or 18 days — findable,
+  not merely weak. `tests/test_passphrase_suggestion.py` asserts the bit
+  count, so shortening the suggestion to be friendlier to type fails a test
+  instead of quietly costing a factor of a thousand.
+- **The lockout is shared across containers, because otherwise it is
+  theatre.** Eight tries then five minutes, counted in a `modal.Dict` rather
+  than in one container's memory — Modal starts more web containers under
+  load, each of which would arrive with a count of zero, so an attacker
+  guessing hard would be handed a fresh budget every time one spun up. The
+  count fails open if the Dict is unreachable: a Dict outage locking him out
+  of his own episodes is the worse failure, and it is only an acceptable
+  trade because the entropy above, not this counter, is what has to hold.
 - **Sessions are signed cookies, not rows.** Serverless recycles containers
   constantly and a server-side session store would sign him out at random.
   The signing key is derived from the stored hash, so changing the

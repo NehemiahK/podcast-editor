@@ -183,7 +183,32 @@ def web():
         return Transcript.from_dict(result["transcript"]), result["note"]
 
     set_worker(on_gpu)
-    application = create_app(PROJECTS)
+
+    class SharedAttempts:
+        """The failed-sign-in count, kept where every container can see it.
+
+        Held in memory it would be worthless here: Modal starts more web
+        containers under load, each with a count of zero, so an attacker
+        guessing hard would be handed a fresh budget every time one spun up.
+        A Dict is the same mechanism the import progress already uses.
+        """
+
+        KEY = "signin"
+
+        def _board(self):
+            return modal.Dict.from_name(f"{APP_NAME}-attempts", create_if_missing=True)
+
+        def read(self):
+            state = self._board().get(self.KEY) or {}
+            return int(state.get("failures", 0)), float(state.get("locked_until", 0.0))
+
+        def write(self, failures, locked_until):
+            self._board()[self.KEY] = {
+                "failures": int(failures),
+                "locked_until": float(locked_until),
+            }
+
+    application = create_app(PROJECTS, attempt_counter=SharedAttempts())
 
     # Everything the app writes -- the project, the transcript, the edits,
     # the export -- has to be committed or the next container will not see

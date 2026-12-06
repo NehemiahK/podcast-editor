@@ -427,9 +427,16 @@ def _guess_type(path: Path) -> str:
 
 
 def create_app(
-    projects_root: Path | None = None, credentials: Credentials | None = None
+    projects_root: Path | None = None,
+    credentials: Credentials | None = None,
+    attempt_counter: object | None = None,
 ) -> FastAPI:
-    """`credentials` is injectable so tests never touch the real Keychain."""
+    """`credentials` is injectable so tests never touch the real Keychain.
+
+    `attempt_counter` is injectable because a hosted deployment has to share
+    the failed-sign-in count across containers for the lockout to mean
+    anything; see podcut.auth.Attempts.
+    """
     root = Path(projects_root or os.environ.get("PODCUT_PROJECTS")
                 or Path.home() / "Podcut").expanduser()
     store = Store(root, credentials)
@@ -524,7 +531,7 @@ def create_app(
             "against. Set PODCUT_PASSPHRASE_HASH (scripts/set_passphrase.py "
             "prints one), or unset PODCUT_HOSTED to run it locally."
         )
-    attempts = Attempts()
+    attempts = Attempts(counter=attempt_counter)
 
     #: Reachable without a session. Everything not on this list is shut.
     #: An allow-list, because the failure mode of forgetting to add a route

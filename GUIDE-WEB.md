@@ -13,6 +13,10 @@ cannot break it, so try things.
 Open the link. Type the passphrase. That's it — no account, nothing to
 install, and it works on a laptop, an iPad or a phone.
 
+The passphrase is six words with dashes between them. It's long on purpose:
+the page is on the open internet, and length is what keeps strangers out. If
+your browser offers to save it, say yes.
+
 It remembers you for a month, so most days you just open the link.
 
 ---
@@ -98,6 +102,10 @@ affects where a cut actually lands.
 
 **It asks for the passphrase again.** Normal after a month, or on a new
 device. Type it in again.
+
+**It says to wait five minutes.** That's the page refusing a run of wrong
+tries — it can't tell you from someone guessing. Wait it out and try again
+with the passphrase pasted rather than typed.
 
 **The page won't load at all.** Check the internet connection first. If
 that's fine, let me know — that one's mine to fix.
