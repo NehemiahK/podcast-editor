@@ -79,6 +79,28 @@ def performance_cores() -> int:
 _PUNCT_ONLY = re.compile(r"^[\s\.,!\?;:\-–—…\"'“”‘’]+$")
 
 
+#: Set when the import should happen somewhere other than this process --
+#: on a hosted deployment, a GPU container that exists for the two minutes it
+#: is needed and then stops costing anything. None means do it here, which is
+#: what his Mac does and what every test does unless it says otherwise.
+#:
+#: The hook takes the same arguments and returns the same pair as the
+#: function below, so "run it elsewhere" is a substitution rather than a
+#: second code path. Nothing in this package knows what is on the other end;
+#: deploy/modal_app.py is the only file that does.
+_WORKER = None
+
+
+def set_worker(worker) -> None:
+    """Run imports through `worker` instead of in this process. None undoes it."""
+    global _WORKER
+    _WORKER = worker
+
+
+def worker() -> object | None:
+    return _WORKER
+
+
 def transcribe_and_label(
     audio_path: str,
     whisper: WhisperConfig,
@@ -94,7 +116,15 @@ def transcribe_and_label(
 
     Transcription gets the first three quarters of the progress bar because it
     takes about three times as long as the labelling.
+
+    When a worker has been registered with `set_worker`, the whole job is
+    handed to it instead. Both halves go together on purpose: diarization
+    wants the same audio and the same GPU that transcription just finished
+    with, so splitting them would mean sending the episode twice.
     """
+    if _WORKER is not None:
+        return _WORKER(audio_path, whisper, diarize_cfg, progress)
+
     from .diarize import DiarizationUnavailable, diarize, label
 
     def phase(lo: float, hi: float):

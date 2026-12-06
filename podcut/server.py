@@ -29,6 +29,7 @@ from fastapi.responses import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
+    RedirectResponse,
     Response,
     StreamingResponse,
 )
@@ -36,6 +37,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .audio import decode_window, probe, require_ffmpeg, write_wav
+from .auth import SESSION_COOKIE, SESSION_SECONDS, Attempts, Auth, check_passphrase
 from .credentials import Credentials
 from .config import Settings
 from .cutpoints import Interval, edited_duration, plan_removals, removal_breakdown
@@ -507,10 +509,88 @@ def create_app(
             "editable": source in (None, "keychain", "file"),
         }
 
+    # -- the door --------------------------------------------------------
+
+    #: On his Mac this is off and nothing changes: the server binds to
+    #: 127.0.0.1 and the window is the only client. Hosted, it is the only
+    #: thing between the open internet and his recordings.
+    hosted = os.environ.get("PODCUT_HOSTED", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+    auth = Auth.from_env()
+    if auth.required and not auth.usable():
+        raise RuntimeError(
+            "This is set to require sign-in but has no passphrase to check "
+            "against. Set PODCUT_PASSPHRASE_HASH (scripts/set_passphrase.py "
+            "prints one), or unset PODCUT_HOSTED to run it locally."
+        )
+    attempts = Attempts()
+
+    #: Reachable without a session. Everything not on this list is shut.
+    #: An allow-list, because the failure mode of forgetting to add a route
+    #: here is a visit to the sign-in page, and the failure mode of
+    #: forgetting to add one to a deny-list is his audio on the internet.
+    OPEN_PATHS = frozenset({"/", "/signin", "/api/signin", "/favicon.ico"})
+
+    def signed_in(request: Request) -> bool:
+        if not auth.required:
+            return True
+        return auth.valid(request.cookies.get(SESSION_COOKIE))
+
+    @app.middleware("http")
+    async def require_session(request: Request, call_next):
+        path = request.url.path
+        if (
+            not auth.required
+            or path in OPEN_PATHS
+            or path.startswith("/static/")
+            or signed_in(request)
+        ):
+            return await call_next(request)
+        # The page asks for JSON and the browser asks for pages; answer each
+        # in its own language rather than sending HTML to fetch().
+        if path.startswith("/api/"):
+            return JSONResponse({"error": "Please sign in again."}, status_code=401)
+        return RedirectResponse("/signin", status_code=303)
+
+    @app.get("/signin", response_class=HTMLResponse)
+    def signin_page() -> HTMLResponse:
+        return HTMLResponse((WEB_DIR / "signin.html").read_text(encoding="utf-8"))
+
+    @app.post("/api/signin")
+    def signin(payload: dict, response: Response) -> dict:
+        if not auth.required:
+            return {"ok": True}
+        waiting = attempts.locked_for()
+        if waiting:
+            raise HTTPException(
+                429, f"Too many tries. Wait {int(waiting // 60) + 1} minutes."
+            )
+        if not check_passphrase(str((payload or {}).get("passphrase", "")),
+                                auth.stored_hash):
+            attempts.record_failure()
+            # One message for every kind of failure: a different one for
+            # "no passphrase given" would tell a guesser when they are close.
+            raise HTTPException(401, "That is not the passphrase.")
+        attempts.record_success()
+        response.set_cookie(
+            SESSION_COOKIE, auth.issue(),
+            max_age=SESSION_SECONDS, httponly=True,
+            secure=auth.secure_cookies, samesite="lax", path="/",
+        )
+        return {"ok": True}
+
+    @app.post("/api/signout")
+    def signout(response: Response) -> dict:
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return {"ok": True}
+
     # -- the window ------------------------------------------------------
 
     @app.get("/", response_class=HTMLResponse)
-    def index() -> HTMLResponse:
+    def index(request: Request):
+        if not signed_in(request):
+            return RedirectResponse("/signin", status_code=303)
         return HTMLResponse((WEB_DIR / "index.html").read_text(encoding="utf-8"))
 
     if WEB_DIR.exists():
@@ -555,7 +635,18 @@ def create_app(
 
     @app.post("/api/projects/import")
     def import_audio(payload: dict) -> dict:
-        """Create a project from a file already on this machine."""
+        """Create a project from a file already on this machine.
+
+        Local only, and refused outright when hosted. "A file already on this
+        machine" means the server's disk, which on his Mac is his disk and
+        on a server is the server's -- so hosted, this would be a signed-in
+        reader of arbitrary server files rather than an import. Drag-and-drop
+        goes through /api/projects/upload, which takes bytes and no path.
+        """
+        if hosted:
+            raise HTTPException(
+                403, "This copy takes uploads rather than file paths."
+            )
         raw = (payload or {}).get("path", "")
         if not raw:
             raise HTTPException(400, "no path given")
@@ -869,6 +960,13 @@ def create_app(
 
     @app.post("/api/update")
     def post_update() -> dict:
+        if hosted:
+            raise HTTPException(
+                403, "A hosted copy is updated by redeploying it, not from inside."
+            )
+        return _apply_update()
+
+    def _apply_update() -> dict:
         """Install the update and say how to restart. Does not restart itself.
 
         Deliberately: the window has to be able to tell him it worked before
@@ -893,6 +991,11 @@ def create_app(
 
     @app.post("/api/update/restart")
     def post_restart() -> dict:
+        if hosted:
+            raise HTTPException(403, "Not something a hosted copy does to itself.")
+        return _restart()
+
+    def _restart() -> dict:
         """Start a fresh copy and let this one go.
 
         The new process is started detached and this one exits a moment later,

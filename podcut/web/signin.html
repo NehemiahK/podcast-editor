@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Podcast Editor</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="signin-body">
+
+<!-- Deliberately one field and one button. Not an account, not an email,
+     nothing to remember except the passphrase itself. -->
+<main class="signin">
+  <h1>Podcast Editor</h1>
+  <p class="sub">Enter the passphrase to continue.</p>
+
+  <form id="form" autocomplete="on">
+    <input id="passphrase" type="password" name="password"
+           autocomplete="current-password" autofocus
+           placeholder="Passphrase" aria-label="Passphrase">
+    <button id="go" class="primary" type="submit">Continue</button>
+  </form>
+
+  <p class="state" id="msg" role="status" aria-live="polite"></p>
+</main>
+
+<script>
+"use strict";
+const form = document.getElementById("form");
+const field = document.getElementById("passphrase");
+const button = document.getElementById("go");
+const msg = document.getElementById("msg");
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!field.value) { field.focus(); return; }
+  button.disabled = true;
+  msg.textContent = "Checking…";
+  msg.className = "state";
+  try {
+    const res = await fetch("/api/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ passphrase: field.value }),
+    });
+    if (res.ok) {
+      msg.textContent = "";
+      // Replace, so Back does not land him on a sign-in page he has passed.
+      location.replace("/");
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    msg.textContent = body.error || "That did not work.";
+    msg.className = "state bad";
+    field.select();
+  } catch (e) {
+    msg.textContent = "Could not reach the editor. Is it still running?";
+    msg.className = "state bad";
+  } finally {
+    button.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

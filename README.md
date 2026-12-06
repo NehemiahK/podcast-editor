@@ -962,6 +962,103 @@ use, which is the first thing to check when "he never sees the button".
 
 ---
 
+## 8c. Running it hosted, so there is nothing to install
+
+The Mac app is still the default and still works offline. This is the other
+way to run the *same* server: at a URL, so he opens a link instead of
+installing anything, from any device, and a dead Mac costs him nothing.
+
+### What it costs
+
+For one person and a weekly 70-minute episode, measured against published
+rates rather than guessed:
+
+| | |
+|---|---|
+| Transcription | 2–4 GPU-minutes, about **$0.03 an episode** — and faster than the 9 minutes he gets locally |
+| Storage | 20 episodes ≈ 2 GB at ~$0.09/GiB/mo = **~$0.20 a month** |
+| Streaming while editing | inside the **1 TiB/month free egress** allowance |
+
+Modal's free tier is around $30 of compute a month, which covers that many
+times over. Two caveats worth keeping in view: one tracker reports that
+allowance changed in September 2026 and it could not be confirmed against
+Modal's own pricing page, and a free tier is a thing somebody else can
+withdraw. The local app has neither property, which is why it stays the
+default.
+
+### The shape
+
+Two containers, which is the entire reason this costs cents:
+
+- **web** — CPU, holds the FastAPI app, alive while his tab is open. Serving
+  a page and streaming audio does not want a GPU.
+- **import_episode** — GPU, alive for the two or three minutes an episode
+  takes, then gone.
+
+They share a Volume, so the 65 MB episode is written once by the web
+container and read in place by the GPU one; nothing large crosses between
+them. `deploy/modal_app.py` is the only file in the project that knows Modal
+exists — the app takes a worker through `podcut.transcribe.set_worker`, so
+another host means rewriting that one file.
+
+### Setting it up
+
+```bash
+.venv/bin/python scripts/set_passphrase.py
+```
+
+It prints a scrypt hash and the exact `modal secret create` line to paste.
+The passphrase itself is never stored or written anywhere, so keep it in a
+password manager; it cannot be recovered from the hash.
+
+```bash
+modal secret create podcast-editor PODCUT_PASSPHRASE_HASH='scrypt$...'
+```
+
+```bash
+modal deploy deploy/modal_app.py
+```
+
+That prints the URL. Send him the URL and the passphrase, by different
+routes if you are being careful. Add `ANTHROPIC_API_KEY` to the same secret
+if you want the AI pass available without him pasting a key.
+
+### The door
+
+Hosted, this server is one URL away from anybody, with his recordings and a
+key that bills him behind it. So:
+
+- **Sign-in is required and the app refuses to start without a passphrase.**
+  Hosted-with-no-passphrase would otherwise come up healthy and accept
+  nobody, which is the worst of both.
+- **Every route is shut by default.** `OPEN_PATHS` is an allow-list, and
+  `tests/test_hosted.py` walks the app's own route table asserting that
+  everything else answers 401 — so a route added next year is covered the
+  day it is added, rather than the day someone remembers.
+- **The passphrase is stored only as a scrypt hash**, salted per deployment,
+  about 70 ms an attempt, with lockout after eight tries.
+- **Sessions are signed cookies, not rows.** Serverless recycles containers
+  constantly and a server-side session store would sign him out at random.
+  The signing key is derived from the stored hash, so changing the
+  passphrase invalidates every existing session for free.
+- **`/api/projects/import` is refused when hosted.** It takes a path on the
+  server's disk, which on his Mac is his disk and on a server is the
+  server's — hosted, it would be a signed-in reader of arbitrary files.
+  Drag-and-drop goes through `/api/projects/upload`, which takes bytes.
+- **The in-app updater is refused when hosted**, because a hosted copy
+  changes by redeploying and the restart endpoint would kill the container.
+
+### What is not done
+
+Deploying needs a Modal account, so the deployment itself is untested — I
+built and tested everything up to `modal deploy`. What *is* verified, on a
+real server over HTTP: the redirect to sign-in, the wrong passphrase, the
+right one, upload, import, and editing a transcript through the browser with
+a session. What is not: cold-start times, whether `L4` is the right GPU, and
+the Volume commit behaviour under real concurrency.
+
+---
+
 ## 9. When something goes wrong
 
 ### The window
@@ -1096,6 +1193,16 @@ Plus:
   dialog offers, what the drop zone takes and what the import endpoint accepts
   are one list — dragging in a .mov used to work while the dialog greyed it
   out.
+- `tests/test_hosted.py` — the door, for when this runs somewhere other than
+  his Mac. Mostly refusals, and the one that earns its keep walks the app's
+  own route table asserting every `/api/` route answers 401 without a
+  session — shut by default rather than open by default, and true of routes
+  nobody has written yet. Also: that the passphrase is never stored, that a
+  mangled secret fails shut instead of 500ing, that two containers accept
+  each other's cookies (serverless recycles them constantly, so a session
+  store would sign him out at random), that changing the passphrase
+  invalidates old sessions, that a hosted copy refuses path-based import and
+  self-updating, and that none of it changes anything on his Mac.
 - `tests/test_update.py` — the self-updater, which is the one place here that
   installs code, so most of the file is about refusal rather than success: an
   update signed by the wrong key, a manifest edited after signing, a zip that

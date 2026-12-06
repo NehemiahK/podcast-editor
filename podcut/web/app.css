@@ -287,3 +287,23 @@ header button { white-space: nowrap; flex: none; }
   #lengths { display: none; }
   #detail-lengths { display: inline; }
 }
+
+/* ---------------------------------------------------------------- sign-in
+   One field on an empty page. The whole screen is the task, so it is
+   centred and large rather than tucked into a corner like a login form. */
+.signin-body { display: grid; place-items: center; }
+.signin {
+  width: min(24rem, 90vw); text-align: center; padding: 0 20px 8vh;
+}
+.signin h1 { margin: 0 0 6px; font-size: 26px; }
+.signin .sub { margin: 0 0 22px; color: var(--ink-soft); font-size: 15px; }
+.signin form { display: flex; flex-direction: column; gap: 10px; }
+.signin input {
+  font: inherit; font-size: 16px; padding: 12px 14px; text-align: center;
+  color: inherit; background: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--radius);
+}
+.signin input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.signin button { font-size: 16px; padding: 12px 14px; }
+.signin .state { min-height: 1.4em; margin: 14px 0 0; font-size: 14px; }
+.signin .state.bad { color: var(--cut); }

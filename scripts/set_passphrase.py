@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Turn a passphrase into the hash a hosted deployment checks against.
+
+    scripts/set_passphrase.py
+
+It asks for the passphrase without echoing it, prints the hash, and never
+writes either to disk. The passphrase itself is not stored anywhere -- only
+its scrypt hash, so reading the deployment's secrets later does not hand
+anyone the passphrase.
+
+Put the printed line in the deployment's secret store:
+
+    modal secret create podcast-editor PODCUT_PASSPHRASE_HASH='scrypt$...'
+
+Changing it signs every existing session out, which is what you want the day
+you think somebody else has it.
+"""
+
+from __future__ import annotations
+
+import getpass
+import secrets
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from podcut.auth import check_passphrase, hash_passphrase  # noqa: E402
+
+#: Four words from a list this size is about 50 bits -- far past anything
+#: guessable through a login that takes 70ms a try and locks out after eight.
+WORDS = (
+    "anchor amber autumn basket beacon bramble candle cedar cinder clover "
+    "copper cobalt coral cotton crimson dapple ember fathom fennel ferry "
+    "flint garnet gather ginger granite harbor hazel heather indigo ivory "
+    "juniper kettle lantern lattice linen marble meadow mellow mortar nectar "
+    "oasis olive orchard paddle parcel pebble pewter pigeon pillar plover "
+    "quarry quince ramble rattle ribbon rosemary saffron sandal sepia shale "
+    "sorrel spindle sprout squall stencil sumac tamarind teal thicket "
+    "thimble timber tinder topaz trellis tulip umber velvet vellum walnut "
+    "willow window winter yarrow yonder zephyr"
+).split()
+
+
+def suggest() -> str:
+    return "-".join(secrets.choice(WORDS) for _ in range(4))
+
+
+def main() -> int:
+    print(__doc__.strip().split("\n\n")[0])
+    print()
+    print(f"If you want one: {suggest()}")
+    print()
+
+    first = getpass.getpass("Passphrase (not shown): ")
+    if len(first) < 8:
+        print("\nToo short -- at least 8 characters.", file=sys.stderr)
+        return 1
+    if first != getpass.getpass("Again: "):
+        print("\nThose did not match.", file=sys.stderr)
+        return 1
+
+    stored = hash_passphrase(first)
+    # Prove the thing being printed actually accepts what was typed, rather
+    # than discovering otherwise at the sign-in page of a live deployment.
+    if not check_passphrase(first, stored):
+        print("\nThe hash did not verify. Do not use it.", file=sys.stderr)
+        return 1
+
+    print("\nThe hash (safe to paste into a secret store; not the passphrase):\n")
+    print(f"PODCUT_PASSPHRASE_HASH={stored}")
+    print()
+    print("For Modal:\n")
+    print(f"  modal secret create podcast-editor \\\n"
+          f"    PODCUT_PASSPHRASE_HASH='{stored}'")
+    print()
+    print("Keep the passphrase itself in a password manager. It is not")
+    print("recoverable from the hash, and nothing here has stored it.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

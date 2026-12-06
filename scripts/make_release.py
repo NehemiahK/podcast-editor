@@ -36,6 +36,7 @@ CONTENTS = [
     "podcut",
     "scripts",
     "tests",
+    "deploy",
 ]
 
 #: Working files that live inside the folders above.
