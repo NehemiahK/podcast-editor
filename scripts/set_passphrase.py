@@ -126,9 +126,13 @@ def main() -> int:
     print("\nThe hash (safe to paste into a secret store; not the passphrase):\n")
     print(f"PODCUT_PASSPHRASE_HASH={stored}")
     print()
-    print("For Modal:\n")
-    print(f"  {modal_command()} secret create podcast-editor \\\n"
-          f"    PODCUT_PASSPHRASE_HASH='{stored}'")
+    # One line, not two joined by a backslash. The wrapped version read
+    # better and copied worse: half a command pasted into a shell is a
+    # prompt that sits there looking broken, at the step where someone is
+    # least sure what they are doing.
+    print("Run this next, exactly as it is -- it is one line:\n")
+    print(f"  {modal_command()} secret create podcast-editor "
+          f"PODCUT_PASSPHRASE_HASH='{stored}'")
     print()
     print("Keep the passphrase itself in a password manager. It is not")
     print("recoverable from the hash, and nothing here has stored it.")
