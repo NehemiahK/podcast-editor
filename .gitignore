@@ -32,3 +32,6 @@ models/
 # Build artefacts and local editor settings.
 podcut.egg-info/
 .claude/
+
+# A draft to paste into an email, not part of the project.
+EMAIL.md
