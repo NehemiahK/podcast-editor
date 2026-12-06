@@ -34,15 +34,15 @@ pycparser==3.12
 pydantic==2.14.4
 pydantic_core==2.50.5
 Pygments==2.21.0
-pyobjc-core==13.1
-pyobjc-framework-Cocoa==13.1
-pyobjc-framework-Quartz==13.1
-pyobjc-framework-Security==13.1
-pyobjc-framework-UniformTypeIdentifiers==13.1
-pyobjc-framework-WebKit==13.1
+pyobjc-core==13.1 ; sys_platform == 'darwin'
+pyobjc-framework-Cocoa==13.1 ; sys_platform == 'darwin'
+pyobjc-framework-Quartz==13.1 ; sys_platform == 'darwin'
+pyobjc-framework-Security==13.1 ; sys_platform == 'darwin'
+pyobjc-framework-UniformTypeIdentifiers==13.1 ; sys_platform == 'darwin'
+pyobjc-framework-WebKit==13.1 ; sys_platform == 'darwin'
 pytest==8.4.2
 python-multipart==0.0.22
-pywebview==6.2.1
+pywebview==6.2.1 ; sys_platform == 'darwin'
 pywhispercpp==1.5.1
 PyYAML==6.0.4
 sherpa-onnx==2.0.3

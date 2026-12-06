@@ -60,6 +60,14 @@ ROOT = Path(__file__).resolve().parent.parent
 
 #: Built from the same requirements.lock the Mac install uses, so the hosted
 #: copy and his copy run identical versions of everything.
+#:
+#: That file carries `sys_platform == 'darwin'` markers on pywebview and the
+#: pyobjc packages, and it has to keep them. They are the Mac window's
+#: dependencies, which this container has no use for -- but pyobjc-core does
+#: not merely go unused on Linux, it refuses to *build*, and takes the whole
+#: image down with it. tests/test_requirements_lock.py holds that line, so a
+#: lock regenerated on a Mac fails in a second rather than six minutes into
+#: a remote build.
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg")
