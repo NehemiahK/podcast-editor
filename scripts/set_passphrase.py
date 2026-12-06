@@ -19,9 +19,26 @@ you think somebody else has it.
 from __future__ import annotations
 
 import getpass
+import hashlib
 import secrets
 import sys
 from pathlib import Path
+
+# macOS ships Python 3.9, whose hashlib has no scrypt, and the failure
+# without this is an AttributeError three frames deep -- which tells someone
+# nothing about what to do next. This script is otherwise pure standard
+# library, so a new enough Python is the only requirement it has.
+if sys.version_info < (3, 11) or not hasattr(hashlib, "scrypt"):
+    found = ".".join(str(n) for n in sys.version_info[:3])
+    print(
+        f"This needs Python 3.11 or newer, and found {found} at {sys.executable}.\n"
+        "\nmacOS ships an old one. Try:\n"
+        "\n    python3.12 scripts/set_passphrase.py\n"
+        "\nor use the app's own Python:\n"
+        "\n    .venv/bin/python scripts/set_passphrase.py\n",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
