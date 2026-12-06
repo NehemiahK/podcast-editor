@@ -35,3 +35,6 @@ podcut.egg-info/
 
 # A draft to paste into an email, not part of the project.
 EMAIL.md
+
+# Built fresh by scripts/make_installer_app.py for each release.
+*.app

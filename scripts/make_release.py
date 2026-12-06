@@ -16,6 +16,7 @@ import argparse
 import re
 import shutil
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -26,7 +27,6 @@ from podcut import __version__  # noqa: E402
 
 #: Everything a fresh Mac needs, and nothing that belongs to this one.
 CONTENTS = [
-    "Install Podcast Editor.command",
     "install.sh",
     "GUIDE.md",
     "GUIDE-WEB.md",
@@ -46,34 +46,59 @@ JUNK = {"__pycache__", ".pytest_cache", ".DS_Store", ".ipynb_checkpoints"}
 #: Kept executable inside the zip. Unix permissions survive a zip only if
 #: they are written deliberately, and an installer that arrives without its
 #: executable bit cannot be double-clicked -- which is the whole point.
-EXECUTABLE = {"Install Podcast Editor.command", "install.sh"}
+EXECUTABLE = {"install.sh"}
+
+#: Built fresh for every release rather than committed, so it can never be
+#: stale against the AppleScript it came from. This is what he double-clicks.
+INSTALLER_APP_NAME = "Install Podcast Editor"
 
 READ_ME_FIRST = """\
 Podcast Editor
 ==============
 
-To set it up: double-click
+Setting it up takes two steps, and the first one looks like it fails.
+That is normal. Read this first and it will make sense.
+
+
+STEP 1 -- double-click
 
     Install Podcast Editor
 
-If macOS says it "cannot be opened because it is from an unidentified
-developer", or nothing happens at all:
+macOS will probably refuse, and say something like "Apple could not verify
+that this app is free of malware". Nothing is wrong, and nothing is broken.
+It says that about anything that did not come from the App Store.
 
-    Right-click it (or Control-click), choose Open, then click Open again.
 
-You only have to do that once, and only because this was downloaded rather
-than bought from the App Store.
+STEP 2 -- tell it to go ahead
 
-Setup takes about ten minutes and needs an internet connection. There is
-nothing to install first and nothing to type -- it brings everything it needs,
-including its own copy of Python. It does not touch anything else on your Mac.
+Open System Settings. Click "Privacy & Security" in the list on the left,
+then scroll right down to the bottom. There will be a line saying Install
+Podcast Editor was blocked, and next to it a button: Open Anyway.
 
-When it finishes you can delete this folder. The app installs itself properly.
+Click Open Anyway, confirm, and type your Mac password if it asks for it.
 
-Once it finishes, open "Podcast Editor" from Spotlight -- press Command-Space,
-type the name, press Return.
+Do step 1 before step 2. The Open Anyway button only shows up for about an
+hour after something was blocked, so if you cannot find it, double-click
+the installer again and then look.
 
-GUIDE.md is how to use it. README.md is for whoever maintains it.
+On an older Mac you may not need any of this. Try right-clicking the
+installer and choosing Open -- if that works, you are done with this part.
+
+
+THEN IT DOES THE REST ON ITS OWN
+
+A window appears showing what it is doing. It takes about ten minutes, needs
+an internet connection, and will not ask you anything. It brings its own
+copy of Python and does not touch anything else on your Mac.
+
+When it says it is ready, that is it. You can throw this folder away.
+
+Open "Podcast Editor" from Spotlight: hold Command, press the space bar,
+type the name, press Return. Or open your Applications folder and drag it
+onto the Dock so it is always there.
+
+
+GUIDE.md is how to use it. README.md is for whoever looks after it.
 """
 
 
@@ -103,8 +128,13 @@ def looks_like_a_private_key(path: Path) -> bool:
 def add(zf: zipfile.ZipFile, source: Path, arcname: str) -> int:
     info = zipfile.ZipInfo.from_file(source, arcname)
     info.compress_type = zipfile.ZIP_DEFLATED
-    mode = 0o755 if source.name in EXECUTABLE else 0o644
-    info.external_attr = mode << 16
+    # Honour the bit the file actually carries, and keep the name list as a
+    # floor for anything that lost its bit in transit. The on-disk check is
+    # what gets `Contents/MacOS/applet` out alive: it is buried inside the
+    # bundle, its name is nothing special, and an .app whose one executable
+    # arrives at 0644 does not open -- it bounces in the Dock, silently.
+    executable = bool(source.stat().st_mode & 0o111) or source.name in EXECUTABLE
+    info.external_attr = (0o755 if executable else 0o644) << 16
     zf.writestr(info, source.read_bytes())
     return source.stat().st_size
 
@@ -135,6 +165,16 @@ def main() -> int:
     top = args.name
     total = files = 0
 
+    # Build the applet into a scratch directory: it is a release artifact,
+    # and leaving a .app lying in the project is how a stale one gets
+    # shipped. Imported here so the rest of the script still runs on a
+    # machine without osacompile.
+    staging = tempfile.mkdtemp(prefix="podcut-release-")
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from make_installer_app import build as build_installer  # noqa: E402
+
+    installer_app = build_installer(INSTALLER_APP_NAME, Path(staging))
+
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
         # writestr with a bare name leaves the mode at 0600, which would
         # arrive as a file only its owner can read.
@@ -152,6 +192,14 @@ def main() -> int:
                 if path.is_file() and wanted(path.relative_to(ROOT)):
                     total += add(zf, path, f"{top}/{path.relative_to(ROOT)}")
                     files += 1
+
+        for path in sorted(installer_app.rglob("*")):
+            if path.is_file():
+                inside = path.relative_to(installer_app.parent)
+                total += add(zf, path, f"{top}/{inside}")
+                files += 1
+
+    shutil.rmtree(staging, ignore_errors=True)
 
     size = target.stat().st_size
     print(f"{target}")

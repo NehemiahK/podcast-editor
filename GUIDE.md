@@ -129,6 +129,13 @@ were on. Let whoever set this up for you know what it says.
 
 ## If something looks wrong
 
+**macOS says it cannot verify the app.** Expected, and not about this app in
+particular — it says that about anything not from the App Store. Open
+System Settings → Privacy & Security, scroll to the bottom, and click
+**Open Anyway**. That button only appears for about an hour after something
+was blocked, so if it is not there, double-click the installer again first.
+On older Macs, right-clicking and choosing Open may be enough.
+
 **It bounces in the Dock and quits.** Run the installer again — double-click
 "Install Podcast Editor" in the folder you downloaded. It is safe to run as
 many times as you like.
