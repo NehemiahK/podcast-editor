@@ -394,6 +394,20 @@ def test_http_is_refused_even_when_the_signature_would_be_valid(keys, live):
         U.apply(cfg)
 
 
+def test_the_updater_has_root_certificates_to_verify_against():
+    """Without these every https fetch fails, and the failure is invisible.
+
+    A python.org Python -- which install.sh fetches when the Mac has none new
+    enough -- ships no root certificates, so `create_default_context()` alone
+    raises CERTIFICATE_VERIFY_FAILED on every URL. The update check swallows
+    network errors on purpose, so the symptom is not an error: it is an app
+    that simply never finds an update, for as long as it is installed. This
+    shipped broken once and was caught by trying it against the real URL
+    rather than by any test, which is why there is now a test.
+    """
+    assert U.trust().get_ca_certs(), "no root certificates: https will never verify"
+
+
 def test_a_check_that_cannot_reach_the_server_is_quiet(keys, live):
     """This runs at launch. A flat wifi must not produce an error on screen."""
     _, public = keys

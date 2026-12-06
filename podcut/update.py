@@ -258,6 +258,27 @@ class Status:
     can_apply: bool = False
 
 
+def trust() -> ssl.SSLContext:
+    """The root certificates to verify the update server against.
+
+    A Python installed from python.org -- which is what install.sh fetches
+    when the Mac has none new enough -- ships no root certificates of its
+    own, so `ssl.create_default_context()` alone verifies nothing and every
+    https fetch fails with CERTIFICATE_VERIFY_FAILED. certifi comes in with
+    the app's own dependencies and carries the bundle pip itself uses.
+
+    This is worth a named function and a test because of how it fails: the
+    update check is deliberately silent about network trouble, so a missing
+    certificate store does not look like a bug. It looks like an app that
+    never has an update available, for as long as it is installed.
+    """
+    try:
+        import certifi
+    except ImportError:                 # fall back to a system store if any
+        return ssl.create_default_context()
+    return ssl.create_default_context(cafile=certifi.where())
+
+
 def _open(url: str, *, cfg: UpdateConfig, timeout: float, cap: int) -> bytes:
     """Fetch a bounded number of bytes over verified HTTPS, and no further.
 
@@ -269,7 +290,7 @@ def _open(url: str, *, cfg: UpdateConfig, timeout: float, cap: int) -> bytes:
     if scheme not in allowed:
         raise Untrusted(f"updates must come over https, not {scheme or 'nothing'}")
 
-    context = ssl.create_default_context() if scheme == "https" else None
+    context = trust() if scheme == "https" else None
     request = Request(url, headers={"User-Agent": "podcast-editor-updater"})
     with urlopen(request, timeout=timeout, context=context) as response:
         final = urlparse(response.geturl()).scheme
