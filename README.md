@@ -34,6 +34,15 @@ The guiding rule is built into the structure, not just the docs:
 
 ### Sending it to someone
 
+Releases live at
+**[github.com/NehemiahK/podcast-editor/releases](https://github.com/NehemiahK/podcast-editor/releases)** —
+send the link, or send the zip itself. Either way they download
+`PodcastEditor-<version>.zip`, unzip, and double-click **Install Podcast
+Editor**. After that first install, new versions arrive as a button inside
+the app; section 8b is how to publish one.
+
+To build a release:
+
 ```bash
 .venv/bin/python scripts/make_release.py
 ```
@@ -861,19 +870,23 @@ waits a few seconds, the window reopens, done.
 
 ### Setting it up, once
 
+**This is already done.** The key lives at `~/.podcast-editor-signing-key`
+(mode 0600, outside the project so it can never be shipped), its public half
+is in `PUBLIC_KEY_HEX`, and `DEFAULT_FEED_URL` points at the repository's
+`releases/latest/download/latest.json`, which always resolves to the newest
+release and so never needs editing. Kept here for the next time, or for
+anyone rebuilding this from scratch:
+
 ```bash
 .venv/bin/python scripts/make_signing_key.py
 ```
 
-That writes a private key to `~/.podcast-editor-signing-key` (mode 0600) and
-prints the public half. Paste that into `PUBLIC_KEY_HEX` in
-`podcut/update.py`, set `DEFAULT_FEED_URL` in the same file to wherever
-`latest.json` will live, then build and install that version on his Mac.
-**Updates can only be accepted by a copy that already carries the key**, so
-this has to happen before the first thing you want to ship.
+That writes the private key and prints the public half to paste into
+`PUBLIC_KEY_HEX`. **Updates can only be accepted by a copy that already
+carries the key**, so it has to happen before the first build you send.
 
-Back the private key up offline. Losing it does not break his install, but it
-does mean no further updates can be published to it.
+Back the private key up offline. Losing it does not break an existing
+install, but it does mean no further updates can be published to it.
 
 ### Publishing one
 
@@ -882,17 +895,28 @@ does mean no further updates can be published to it.
 ```
 
 ```bash
-.venv/bin/python scripts/publish_update.py --url https://…/PodcastEditor-0.2.0.zip --notes "Import is three times faster."
+.venv/bin/python scripts/publish_update.py --url "https://github.com/NehemiahK/podcast-editor/releases/download/v0.2.0/PodcastEditor-0.2.0.zip" --notes "Import is three times faster."
 ```
 
-Then two uploads to any static host — a GitHub release works and costs
-nothing: the zip at exactly that `--url`, then `dist/latest.json` at the feed
-URL. **In that order**: the moment `latest.json` is readable, every installed
-copy offers the update and goes looking for the zip.
+```bash
+gh release create v0.2.0 dist/PodcastEditor-0.2.0.zip --title 0.2.0 --notes "Import is three times faster." && gh release upload v0.2.0 dist/latest.json
+```
+
+The zip goes up first and `latest.json` second, in that order: the moment
+`latest.json` is readable, every installed copy offers the update and goes
+looking for the zip. Bump `__version__` in `podcut/__init__.py` and `version`
+in `pyproject.toml` together before building; `publish_update.py` reads the
+first one.
 
 `publish_update.py` verifies its own output with the same code the app uses,
 and refuses if the key it signed with is not the key baked into the build —
 which is the mistake that would otherwise only surface on his Mac.
+
+**GitHub's CDN caches the feed for a minute or two.** Publishing 0.2.0 and
+checking immediately returned the previous `latest.json`, and the app
+correctly concluded there was nothing new. It is not a bug and there is
+nothing to fix in the app — but do not panic if the button is not there the
+instant you upload, and do not publish twice because of it.
 
 ### Why it is signed rather than just fetched over HTTPS
 
