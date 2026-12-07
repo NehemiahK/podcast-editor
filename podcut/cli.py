@@ -172,9 +172,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             f" ({settings.whisper.compute_type}), language={settings.whisper.language}")
     say(f"  whisper speed    beam {settings.whisper.beam_size},"
         f" {threads} threads{'' if settings.whisper.cpu_threads else ' (the fast cores)'}")
-    if backend == "faster-whisper":
-        say("                   this is the CPU fallback; on a Mac with a GPU,"
-            " unsetting PODCUT_ASR_BACKEND is 3.1x faster (README 8)")
+    if backend in ("whisper.cpp", "whispercpp"):
+        say("                   faster, but its word timings are too loose to"
+            " cut on: expect cuts to land beside short words (README 8)")
     from .diarize import model_dir, models_present
 
     if not settings.diarize.enabled:
@@ -266,6 +266,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     from .project import Project
 
     settings = _settings_from_args(args)
+    settings = _with_stored_key(settings)
     project = Project.open(args.project)
     transcript = project.load_transcript()
 
@@ -542,6 +543,31 @@ def cmd_run(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # argument plumbing
 # ---------------------------------------------------------------------------
+
+
+def _with_stored_key(settings: Settings) -> Settings:
+    """Fill in the saved Anthropic key, for the commands that need one.
+
+    `Settings.from_env()` only sees `ANTHROPIC_API_KEY`, but the key normally
+    lives in the Keychain -- that is where the window saves it. Without this
+    the AI pass failed from the terminal with the SDK's own "could not resolve
+    authentication method", even though `doctor` reported a key was saved,
+    because `doctor` reads the Keychain directly and never built an LLM client.
+    The window does the same fill-in; see `create_app` in server.py.
+
+    Only called by the commands that talk to the model, so the other
+    subcommands never touch the Keychain.
+    """
+    if settings.llm.api_key:
+        return settings
+    from dataclasses import replace
+
+    from .credentials import Credentials
+
+    stored = Credentials().read()
+    if not stored:
+        return settings
+    return replace(settings, llm=replace(settings.llm, api_key=stored))
 
 
 def _settings_from_args(args: argparse.Namespace) -> Settings:

@@ -65,6 +65,33 @@ CUTS_TOOL = {
     },
 }
 
+
+def _strict(schema: dict) -> dict:
+    """Copy a JSON schema with `additionalProperties: false` on every object.
+
+    Structured outputs requires it; tool input schemas did not. Deriving it
+    rather than writing it out twice keeps CUTS_TOOL the only description of
+    the shape.
+    """
+    out = dict(schema)
+    if out.get("type") == "object":
+        out["additionalProperties"] = False
+        out["properties"] = {
+            key: _strict(value) for key, value in (out.get("properties") or {}).items()
+        }
+    if out.get("type") == "array" and isinstance(out.get("items"), dict):
+        out["items"] = _strict(out["items"])
+    return out
+
+
+# The cuts come back as JSON in a text block, not as a tool call: forced tool
+# use (`tool_choice` of "tool" or "any") is rejected with a 400 on Sonnet 5.5
+# and the other current models, and plain "auto" would be no guarantee that the
+# model called the tool at all. Structured outputs is the documented way to
+# pin the response to a fixed shape.
+CUTS_SCHEMA = _strict(CUTS_TOOL["input_schema"])
+
+
 SYSTEM_PROMPT = """\
 You are the editing assistant for an audio-only podcast. You decide WHAT to cut.
 You never decide how to cut it: deterministic code converts your word ranges
@@ -209,7 +236,7 @@ def build_user_message(
             " like a repetition of something you saw in an earlier part -- you can"
             " only see a window, and the speaker may be making a deliberate callback."
         )
-    parts += ["", chunk.text, "", f"Call {TOOL_NAME} with the cuts for this part."]
+    parts += ["", chunk.text, "", "Answer with the cuts for this part."]
     return "\n".join(parts)
 
 
@@ -304,8 +331,9 @@ def propose_cuts(
                 model=cfg.model,
                 max_tokens=cfg.max_tokens,
                 system=SYSTEM_PROMPT,
-                tools=[CUTS_TOOL],
-                tool_choice={"type": "tool", "name": TOOL_NAME},
+                output_config={
+                    "format": {"type": "json_schema", "schema": CUTS_SCHEMA}
+                },
                 messages=messages,
             )
             usage = getattr(response, "usage", None)
@@ -332,7 +360,7 @@ def propose_cuts(
                 break
             correction = (
                 f"That response could not be used: {shape_error}\n"
-                f"Call {TOOL_NAME} again with valid input. Word ids must be"
+                "Answer again, with valid JSON. Word ids must be"
                 f" integers between {chunk.first_word_id} and"
                 f" {chunk.last_word_id} that appear in the transcript above."
             )
@@ -374,37 +402,51 @@ def propose_cuts(
     )
 
 
+def _cuts_from(payload) -> tuple[list[dict], str | None]:
+    """Validate the decoded answer and return its cuts list."""
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            return [], f"the answer was not valid JSON ({exc})"
+    if not isinstance(payload, dict):
+        return [], f"the answer was {type(payload).__name__}, expected an object"
+    if "cuts" not in payload:
+        return [], "the answer has no 'cuts' key"
+    cuts = payload["cuts"]
+    if not isinstance(cuts, list):
+        return [], f"'cuts' was {type(cuts).__name__}, expected a list"
+    return cuts, None
+
+
 def extract_tool_payload(response) -> tuple[list[dict], str | None]:
-    """Pull the cuts list out of a tool_use block.
+    """Pull the cuts list out of a response.
+
+    The model answers with JSON in a text block, because the request pins the
+    shape with structured outputs. A `tool_use` block is still read, so the
+    hand-built responses in the tests -- and any model answering the older way
+    -- keep working.
 
     Returns (cuts, None) or ([], "why it is unusable"). Separated out so it can
     be unit-tested against hand-built responses with no API call.
     """
     blocks = getattr(response, "content", None) or []
     for block in blocks:
-        if getattr(block, "type", None) != "tool_use":
-            continue
-        if getattr(block, "name", None) != TOOL_NAME:
-            continue
-        payload = getattr(block, "input", None)
-        if isinstance(payload, str):
-            try:
-                payload = json.loads(payload)
-            except json.JSONDecodeError as exc:
-                return [], f"tool input was not valid JSON ({exc})"
-        if not isinstance(payload, dict):
-            return [], f"tool input was {type(payload).__name__}, expected an object"
-        if "cuts" not in payload:
-            return [], "tool input has no 'cuts' key"
-        cuts = payload["cuts"]
-        if not isinstance(cuts, list):
-            return [], f"'cuts' was {type(cuts).__name__}, expected a list"
-        return cuts, None
+        btype = getattr(block, "type", None)
+        if btype == "tool_use":
+            if getattr(block, "name", None) != TOOL_NAME:
+                continue
+            return _cuts_from(getattr(block, "input", None))
+        if btype == "text":
+            text = getattr(block, "text", None) or ""
+            if not text.strip():
+                continue
+            return _cuts_from(text)
 
     stop = getattr(response, "stop_reason", None)
     if stop == "max_tokens":
-        return [], "response hit the token limit before finishing the tool call"
-    return [], f"no {TOOL_NAME} tool call in the response (stop_reason={stop!r})"
+        return [], "response hit the token limit before finishing"
+    return [], f"no cuts in the response (stop_reason={stop!r})"
 
 
 def _assistant_echo(response) -> list[dict]:

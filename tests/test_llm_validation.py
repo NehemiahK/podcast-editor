@@ -333,13 +333,33 @@ def test_cuts_that_is_not_a_list_is_an_error():
     assert cuts == [] and "expected a list" in err
 
 
-def test_a_response_with_no_tool_call_is_an_error():
+def test_prose_instead_of_json_is_an_error():
+    """The cuts arrive as JSON in a text block, so prose there is unusable.
+
+    It still has to be *rejected* rather than half-read: the caller retries on
+    the message, and a cut invented from prose would edit the wrong audio.
+    """
     response = SimpleNamespace(
         content=[SimpleNamespace(type="text", text="I think you should cut the intro.")],
         stop_reason="end_turn",
     )
     cuts, err = extract_tool_payload(response)
-    assert cuts == [] and "no propose_cuts tool call" in err
+    assert cuts == [] and "not valid JSON" in err
+
+
+def test_json_in_a_text_block_is_read():
+    response = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text='{"cuts": [{"start_word_id": 1}]}')],
+        stop_reason="end_turn",
+    )
+    cuts, err = extract_tool_payload(response)
+    assert err is None and cuts == [{"start_word_id": 1}]
+
+
+def test_an_empty_response_says_so():
+    response = SimpleNamespace(content=[], stop_reason="end_turn")
+    cuts, err = extract_tool_payload(response)
+    assert cuts == [] and "no cuts in the response" in err
 
 
 def test_a_truncated_response_says_so():
@@ -445,12 +465,45 @@ def test_token_usage_is_reported():
     assert result.input_tokens == 10 and result.output_tokens == 5
 
 
-def test_the_forced_tool_choice_is_sent():
+def test_the_shape_is_pinned_with_structured_outputs():
     client = FakeClient([tool_use({"cuts": []})])
     propose_cuts(t10(), "", LLMConfig(), client=client)
     request = client.requests[0]
-    assert request["tool_choice"] == {"type": "tool", "name": TOOL_NAME}
-    assert request["tools"][0]["name"] == TOOL_NAME
+    fmt = request["output_config"]["format"]
+    assert fmt["type"] == "json_schema"
+    assert fmt["schema"]["required"] == ["cuts"]
+    assert "start_word_id" in (
+        fmt["schema"]["properties"]["cuts"]["items"]["properties"]
+    )
+
+
+def test_forced_tool_choice_is_never_sent():
+    """The current models answer a forced `tool_choice` with a 400.
+
+    Sonnet 5.5 and the rest reject both "any" and "tool", which is why the
+    shape is pinned with structured outputs instead. Asking for the tool again
+    would break every AI pass, so it is worth a test of its own.
+    """
+    client = FakeClient([tool_use({"cuts": []})])
+    propose_cuts(t10(), "", LLMConfig(), client=client)
+    request = client.requests[0]
+    assert "tool_choice" not in request
+    assert "tools" not in request
+
+
+def test_every_object_in_the_schema_forbids_extra_keys():
+    """Structured outputs rejects a schema whose objects allow extra keys."""
+    from podcut.llm import CUTS_SCHEMA
+
+    def check(node):
+        if node.get("type") == "object":
+            assert node.get("additionalProperties") is False, node
+            for child in (node.get("properties") or {}).values():
+                check(child)
+        if node.get("type") == "array" and isinstance(node.get("items"), dict):
+            check(node["items"])
+
+    check(CUTS_SCHEMA)
 
 
 # ---------------------------------------------------------------- speakers

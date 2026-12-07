@@ -170,3 +170,57 @@ def test_a_seventy_minute_episode_costs_pennies():
     assert by_id["claude-haiku-5-5"] < 0.02
     assert by_id[DEFAULT_MODEL] < 0.25
     assert by_id["claude-opus-5-5"] < 0.50
+
+
+# ------------------------------------------------------- the CLI's key wiring
+#
+# `Settings.from_env()` only reads ANTHROPIC_API_KEY, but the window saves the
+# key in the Keychain. The AI pass ran from the terminal without it and died
+# inside the SDK with "could not resolve authentication method" -- while
+# `podcut doctor` cheerfully reported a key was saved, because it reads the
+# Keychain directly and never builds a client. These two cover that gap.
+
+
+def test_the_cli_fills_in_the_stored_key(tmp_path, monkeypatch):
+    from podcut.cli import _with_stored_key
+    from podcut.config import Settings
+
+    store = FileStore(tmp_path / "api-key")
+    store.write("sk-ant-api03-0000000000000000000000000000TEST")
+    monkeypatch.setattr(
+        "podcut.credentials.default_store", lambda *a, **k: store
+    )
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    settings = _with_stored_key(Settings.from_env())
+    assert settings.llm.api_key == "sk-ant-api03-0000000000000000000000000000TEST"
+
+
+def test_an_explicit_key_is_not_overwritten(tmp_path, monkeypatch):
+    """A key in the environment stays put: it is the more deliberate one."""
+    from dataclasses import replace
+
+    from podcut.cli import _with_stored_key
+    from podcut.config import Settings
+
+    store = FileStore(tmp_path / "api-key")
+    store.write("sk-ant-api03-0000000000000000000000000000FILE")
+    monkeypatch.setattr(
+        "podcut.credentials.default_store", lambda *a, **k: store
+    )
+
+    base = Settings.from_env()
+    given = replace(base, llm=replace(base.llm, api_key="sk-ant-explicit"))
+    assert _with_stored_key(given).llm.api_key == "sk-ant-explicit"
+
+
+def test_no_stored_key_leaves_the_settings_alone(tmp_path, monkeypatch):
+    from podcut.cli import _with_stored_key
+    from podcut.config import Settings
+
+    monkeypatch.setattr(
+        "podcut.credentials.default_store",
+        lambda *a, **k: FileStore(tmp_path / "nothing" / "api-key"),
+    )
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert _with_stored_key(Settings.from_env()).llm.api_key is None
