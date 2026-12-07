@@ -40,7 +40,14 @@ LAUNCHER = """#!/bin/bash
 here="$(cd "$(dirname "$0")" && pwd)"
 export PYTHONHOME={home}
 export PYTHONPATH={paths}
-export PODCUT_PROJECTS="${{PODCUT_PROJECTS:-{projects}}}"
+# Via an intermediate variable, not inline in the ${{...:-...}}. A quoted
+# value inside a double-quoted expansion keeps its quotes as part of the
+# value, so the inline form set PODCUT_PROJECTS to "'/Users/...'" -- quotes
+# and all -- and the app died trying to mkdir a directory named "'" at the
+# filesystem root. It failed only under `open`, where the working directory
+# is /, and never in a terminal, where the relative path happened to work.
+podcut_projects_default={projects}
+export PODCUT_PROJECTS="${{PODCUT_PROJECTS:-$podcut_projects_default}}"
 # Optional: an .env next to the project, for ANTHROPIC_API_KEY and the like.
 if [ -f {env_file} ]; then set -a; . {env_file}; set +a; fi
 exec "$here/{binary}" "$here/../Resources/main.py" "$@"
