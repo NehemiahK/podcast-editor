@@ -317,9 +317,16 @@ async function refreshVoices() {
   if (!st.available) { el.voices.classList.add("hidden"); return; }
   const found = st.found || 0;
   const pinned = st.asked_for || 0;
-  el.voices.textContent = found
-    ? `${found} ${found === 1 ? "voice" : "voices"}${pinned ? " (set by you)" : ""}`
+  // "1 voice" on its own reads as a status, not a button -- which is how it
+  // was missed in testing. The trailing "change" is what says it can be
+  // clicked, and it is spelled out rather than left to an icon.
+  const what = found
+    ? `${found} ${found === 1 ? "voice" : "voices"}`
     : "no speaker labels";
+  el.voices.textContent = `${what} \u2014 change`;
+  el.voices.title = pinned
+    ? `You said there are ${pinned}. Click to change that.`
+    : "Click to say how many people are talking.";
   el.voices.classList.remove("hidden");
   showDetail(true);
 }
@@ -338,7 +345,11 @@ el.voices.onclick = () => {
         [{ label: "Label them again", primary: true, onClick: () => relabel() },
          { label: "Work it out itself", onClick: () => relabel(0) },
          { label: "Cancel", onClick: modalClose }],
-        { ask: true, value: pinned ? String(pinned) : "", placeholder: "2" });
+        // A real value, not a placeholder. The placeholder rendered as a
+        // greyed "2" that looked filled in, so pressing the obvious blue
+        // button on an empty field answered "Give a number between 1 and 10".
+        // Two is also the right guess for an interview.
+        { ask: true, value: String(pinned || 2), placeholder: "2" });
 };
 
 async function relabel(forced) {

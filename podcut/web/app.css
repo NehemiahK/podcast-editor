@@ -307,3 +307,19 @@ header button { white-space: nowrap; flex: none; }
 .signin button { font-size: 16px; padding: 12px 14px; }
 .signin .state { min-height: 1.4em; margin: 14px 0 0; font-size: 14px; }
 .signin .state.bad { color: var(--cut); }
+
+/* The "N voices — change" control in the episode's detail line.
+   It began life as a bare .plain button, which rendered as small grey text
+   and read as a status rather than something to press -- so it went unused
+   in testing by the person it was built for. Underlined and coloured, it
+   looks like what it is. */
+#voices {
+  border-color: transparent;
+  color: var(--link, #0a58d0);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  padding: 0 4px;
+  font-size: inherit;
+}
+#voices:hover:not(:disabled) { background: var(--bg); border-color: var(--line); }
