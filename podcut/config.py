@@ -31,14 +31,14 @@ DEFAULT_STANDING_RULES = """\
 """
 
 
-#: The weights each backend wants when nobody says otherwise. One name does
-#: not suit both: large-v3-turbo on the GPU is faster AND more faithful than
-#: medium (measurements in README section 8), but the same weights on the CPU
-#: would be slower than medium, not faster. Overridden by PODCUT_WHISPER_MODEL.
+#: The weights each backend wants when nobody says otherwise. turbo on the CPU
+#: is slower than medium would be, and it is still what faster-whisper gets:
+#: medium tidies the speech up, writing down half the stutters this app exists
+#: to cut (README section 8). Overridden by PODCUT_WHISPER_MODEL.
 DEFAULT_MODELS = {
     "whisper.cpp": "large-v3-turbo",
     "whispercpp": "large-v3-turbo",
-    "faster-whisper": "medium",
+    "faster-whisper": "large-v3-turbo",
 }
 
 
@@ -59,17 +59,27 @@ class WhisperConfig:
     condition_on_previous_text: bool = False  # avoids repetition loops
     # Recurring names, Hebrew words, show title -- helps Whisper spell them.
     initial_prompt: str | None = None
-    # "whisper.cpp" (Metal on Apple Silicon) or "faster-whisper" (CPU).
-    # whisper.cpp with large-v3-turbo is the default on both counts that
-    # matter: 3.1x faster than faster-whisper/medium -- 9 minutes against 28
-    # for a 70-minute episode -- and it writes down four times as many of the
-    # stutters this app exists to cut (38 immediate word repetitions against
-    # 9 on the real excerpt). It was not always so: whisper.cpp with *medium*
-    # tidied the speech up, showing 9 repetitions where faster-whisper found
-    # 19, and that is what kept it off the default for a while. The fault was
-    # medium's, not the backend's. faster-whisper remains the fallback for
-    # machines with no usable GPU. README section 8 has the measurements.
-    backend: str = "whisper.cpp"
+    # "faster-whisper" (CPU) or "whisper.cpp" (Metal on Apple Silicon).
+    #
+    # faster-whisper is the default because whisper.cpp's word timestamps are
+    # not usable for cutting. It tiles them: each word's span runs to the start
+    # of the next, so the pauses are swallowed and every boundary drifts. On
+    # the 50-second sample it reported 7 gaps between 151 words where
+    # faster-whisper reported 35, and by the fourth word the error was 0.5s.
+    # Cutting one "um" then removed the wrong 0.3s and clipped the word before
+    # it -- worse than not cutting, and the most common edit there is. Enabling
+    # whisper.cpp's DTW alignment does not help from here: it writes a per-token
+    # t_dtw, while the pieces this code reads carry the segment's own t0/t1, so
+    # the timings come back identical.
+    #
+    # The cost is speed, not faithfulness: 3.0x realtime against 6.6x, so about
+    # 23 minutes for a 70-minute episode instead of 10. Both backends on
+    # large-v3-turbo found the same 152 words on the sample, stutters included.
+    #
+    # whisper.cpp is still here behind PODCUT_ASR_BACKEND for a fast rough
+    # pass. Do not make it the default again without first reading word
+    # timings off the raw tokens. README section 8 has the measurements.
+    backend: str = "faster-whisper"
 
 
 @dataclass(frozen=True)

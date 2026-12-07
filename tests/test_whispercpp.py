@@ -94,26 +94,30 @@ def test_no_words_makes_no_paragraphs():
 
 # --------------------------------------------------------------- the default
 
-def test_the_default_backend_is_the_gpu_one():
-    """The measured winner, recorded so a stray edit cannot quietly undo it.
+def test_the_default_backend_is_the_one_with_usable_timings():
+    """Recorded so a stray edit -- or a speed comparison -- cannot undo it.
 
-    whisper.cpp + large-v3-turbo is both 3.1x faster than the CPU backend AND
-    writes down four times as many stutters. README section 8 has the numbers.
+    whisper.cpp is the faster backend and was the default for that reason, but
+    it tiles its word timestamps: each word runs to the start of the next, so
+    the pauses are swallowed and the boundaries drift. Cutting a single "um"
+    then removes the wrong audio. faster-whisper is 2.2x slower and correct.
+    README section 8 has the numbers.
     """
     cfg = Settings.from_env(env={}).whisper
-    assert cfg.backend == "whisper.cpp"
+    assert cfg.backend == "faster-whisper"
     assert cfg.model == "large-v3-turbo"
 
 
-def test_choosing_a_backend_chooses_its_weights():
-    """One model name cannot serve both backends.
+def test_both_backends_get_turbo():
+    """medium is cheaper on the CPU and still not worth it.
 
-    large-v3-turbo is the fastest option on the GPU and one of the slowest on
-    the CPU, so asking for the CPU backend has to bring medium with it.
+    It tidies the speech up, writing down about half the stutters this app
+    exists to cut, so the slower weights come with the CPU backend too.
     """
-    cfg = Settings.from_env(env={"PODCUT_ASR_BACKEND": "faster-whisper"}).whisper
-    assert cfg.backend == "faster-whisper"
-    assert cfg.model == "medium"
+    for name in ("faster-whisper", "whisper.cpp", "whispercpp"):
+        cfg = Settings.from_env(env={"PODCUT_ASR_BACKEND": name}).whisper
+        assert cfg.backend == name
+        assert cfg.model == "large-v3-turbo", name
 
 
 def test_naming_the_weights_still_wins():

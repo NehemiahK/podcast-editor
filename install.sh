@@ -4,7 +4,7 @@
 #
 #   ./install.sh                 the whole thing
 #   ./install.sh --skip-model    don't pre-download the models
-#   ./install.sh --cpu-model     also get the CPU fallback model (1.5 GB more)
+#   ./install.sh --fast-model    also get whisper.cpp's weights (1.5 GB more)
 #   ./install.sh --name "Editor" call the app something else
 #   ./install.sh --projects DIR  keep episodes somewhere other than ~/<name>
 #
@@ -23,11 +23,11 @@ HOME_DIR="$HOME/Library/Application Support/Podcast Editor"
 APP_NAME="Podcast Editor"
 PROJECTS=""
 SKIP_MODEL=0
-CPU_MODEL=0
+FAST_MODEL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --skip-model) SKIP_MODEL=1; shift ;;
-    --cpu-model) CPU_MODEL=1; shift ;;
+    --fast-model) FAST_MODEL=1; shift ;;
     --name) APP_NAME="$2"; shift 2 ;;
     --projects) PROJECTS="$2"; shift 2 ;;
     -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -192,8 +192,9 @@ if [ "$SKIP_MODEL" = "1" ]; then
   warn "skipped — they download the first time an episode is opened"
 else
   note "downloading about 1.5 GB, once, so the first episode isn't a surprise…"
-  # Whichever backend the app is actually configured to use. On a Mac with a
-  # GPU that is whisper.cpp + large-v3-turbo; config.py explains why.
+  # Whichever backend the app is actually configured to use: faster-whisper
+  # with large-v3-turbo, whose word timings are the ones the cutting needs.
+  # config.py explains why whisper.cpp is not it.
   .venv/bin/python - <<'PY'
 import os
 from podcut.config import Settings
@@ -219,17 +220,20 @@ PY
   if ! .venv/bin/python scripts/get_diarization_models.py; then
     warn "could not fetch the speaker models — everything else still works"
   fi
-  # The CPU backend keeps its own copy of the weights, in its own format.
-  # Only worth 1.5 GB as insurance against a Mac with no usable GPU.
-  if [ "$CPU_MODEL" = "1" ]; then
-    note "and the CPU fallback model, another 1.5 GB…"
-    .venv/bin/python - <<'CPU' || warn "could not fetch it; it downloads on first use if ever needed"
-from faster_whisper import WhisperModel
-from podcut.config import DEFAULT_MODELS
+  # whisper.cpp keeps its own copy of the weights, in its own format. Only
+  # worth 1.5 GB for a fast rough pass: it runs at 6.6x realtime against 3.0x,
+  # but its word timings are too loose to cut on. See config.py.
+  if [ "$FAST_MODEL" = "1" ]; then
+    note "and whisper.cpp's weights for a fast rough pass, another 1.5 GB…"
+    .venv/bin/python - <<'FAST' || warn "could not fetch them; they download on first use if ever needed"
+import os
 
-WhisperModel(DEFAULT_MODELS["faster-whisper"], device="cpu", compute_type="int8")
-print("  CPU fallback model ready")
-CPU
+from podcut.config import DEFAULT_MODELS
+from pywhispercpp.model import Model
+
+Model(DEFAULT_MODELS["whisper.cpp"], redirect_whispercpp_logs_to=os.devnull)
+print("  whisper.cpp weights ready")
+FAST
   fi
   ok "done"
 fi

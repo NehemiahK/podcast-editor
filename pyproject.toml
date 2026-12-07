@@ -17,8 +17,9 @@ dependencies = [
     # Who is speaking. 20 MB of wheel, no torch, no account -- see
     # podcut/diarize.py. The models it needs are a separate 36 MB download.
     "sherpa-onnx>=2.0,<3",
-    # The transcription backend: whisper.cpp with Metal on Apple Silicon.
-    # The default -- see WhisperConfig.backend for the measurements.
+    # The optional fast backend: whisper.cpp with Metal on Apple Silicon. Not
+    # the default, because its word timings are too loose to cut on -- see
+    # WhisperConfig.backend for the measurements.
     "pywhispercpp>=1.5,<2",
     # Signature checking for the self-updater, and nothing else. The updater
     # is the one place here that installs code, so it verifies an Ed25519

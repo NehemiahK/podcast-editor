@@ -111,7 +111,7 @@ takes about ten minutes, most of it the 1.5 GB model download, and it is safe
 to run again — it skips whatever is already done.
 
 If Homebrew is not installed it stops and gives you the one line to paste
-first. Options: `--skip-model`, `--cpu-model`, `--name "Something Else"`,
+first. Options: `--skip-model`, `--fast-model`, `--name "Something Else"`,
 `--projects ~/Documents/Episodes`.
 
 When it finishes, open **Podcast Editor** from Spotlight. That is the whole
@@ -543,9 +543,12 @@ window is sent as numbered words:
 [1023] so [1024] um [1025] what [1026] I [1027] wanted
 ```
 
-together with the standing rules and your episode instructions. The model
-answers through a forced tool call, so the shape is enforced by the API rather
-than by parsing prose:
+together with the standing rules and your episode instructions. The shape is
+enforced by the API rather than by parsing prose — through structured outputs
+(`output_config.format`), which replaced a forced tool call: the current
+models answer `tool_choice` of `"tool"` or `"any"` with a 400, and plain
+`"auto"` would be no guarantee the tool was called at all. The cuts arrive as
+JSON in a text block:
 
 ```json
 {"cuts": [{"start_word_id": 1024, "end_word_id": 1024,
@@ -627,7 +630,8 @@ exist. Measured on the same machine and audio:
 Two of those deserve comment. **`large-v3-turbo` is not faster here**, despite
 being the obvious candidate: its decoder is tiny but its encoder is large-v3's,
 and on a CPU the encoder is the bill. (On the GPU that reverses completely and
-it becomes the fastest thing measured — see the whisper.cpp subsection below.
+it becomes the fastest thing measured, though not the default — see the
+whisper.cpp subsection below.
 "Not faster" was true of the CPU and only of the CPU, and reading it as a fact
 about the model cost this project several weeks of 28-minute transcriptions.) **Batched inference does not help
 either** — it is a GPU optimisation; on CPU the cores are already saturated by
@@ -691,26 +695,27 @@ It is worth re-measuring on an M2/M3/M4, where the GPU is much stronger
 relative to the CPU; `podcut doctor` and the transcribe output both print which
 device and compute type were actually used.
 
-**whisper.cpp with Metal and `large-v3-turbo` is the default, and it wins on
-both counts at once.** This started as the one route left that might halve
-transcription. It does better than that, and the version of it that is now the
-default was nearly thrown away on the strength of a measurement that turned
-out to be about the model, not the backend. All of these are the same
-10-minute excerpt on the same M1:
+**faster-whisper with `large-v3-turbo` is the default. whisper.cpp is
+faster and more faithful and is still not the default, because its word
+timestamps cannot be cut on.** That reversal is the subject of the second half
+of this subsection; the speed and faithfulness measurements below are
+unchanged and still the reason whisper.cpp is worth keeping as an option. All
+of these are the same 10-minute excerpt on the same M1:
 
 | backend and model | speed | a 70-minute episode | words | repetitions kept | worst seam step |
 |---|---|---|---|---|---|
 | faster-whisper `medium`, beam 5 | 2.47x | 28.3 min | 1562 | 9 | 0.30 |
 | whisper.cpp `medium`, beam 5 (Metal) | 5.66x | 12.4 min | 1495 | 9 | 0.37 |
 | whisper.cpp `medium`, greedy (Metal) | 5.90x | 11.9 min | 1487 | — | 0.37 |
-| **whisper.cpp `large-v3-turbo`, beam 5 (Metal)** *(default)* | **7.80x** | **9.0 min** | **1699** | **38** | **0.33** |
+| **whisper.cpp `large-v3-turbo`, beam 5 (Metal)** *(fast, unusable timings)* | **7.80x** | **9.0 min** | **1699** | **38** | **0.33** |
 
 Three things to read out of that table.
 
-**The speed target is met.** 9.0 minutes for a 70-minute episode, against the
-PRD's under-10. It is 3.1x the CPU default. Beam search costs almost nothing
-on the GPU, so there is no reason to drop to greedy, and the model loads in
-1.2s once the weights are on disk.
+**The speed target is met, by the backend that is not the default.** 9.0
+minutes for a 70-minute episode, against the PRD's under-10. Beam search costs
+almost nothing on the GPU, so there is no reason to drop to greedy, and the
+model loads in 1.2s once the weights are on disk. The default gives this up:
+see "the timestamps are the whole problem" below.
 
 **The faithfulness went the right way too, which is the surprising part.**
 `large-v3-turbo` writes down **38 immediate word repetitions where
@@ -754,30 +759,86 @@ the test that would have separated the two was simply not run until later.
 `podcut/config.py` carries that story next to the default so nobody re-derives
 it.
 
-The CPU backend stays as the fallback for a Mac with no usable GPU:
+**And then the timestamps turned out to be the whole problem.** Everything
+above is about which words get written down. None of it is about *where* they
+are, and that is what a cut is made of.
+
+whisper.cpp does not mark where words are. It tiles them: each word's span
+runs to the start of the next, so the pauses get swallowed into whichever word
+precedes them and every boundary drifts by the accumulated silence. On a
+50-second sample it reported **7 gaps wider than 50ms between 151 word
+boundaries, where faster-whisper reported 35**. By the fourth word the error
+was 0.5s:
+
+| word | really | whisper.cpp | faster-whisper |
+|---|---|---|---|
+| `show.` | 0.90–1.26 | 0.87–1.28 | 0.90–1.26 |
+| `Today,` | 1.56–1.90 | 1.28–1.79 | 1.56–1.90 |
+| `um,` | 2.16–2.46 | 1.79–2.21 | 2.16–2.46 |
+| `we're` | 2.70–3.00 | 2.21–2.43 | 2.70–3.00 |
+
+It also emits degenerate spans — that second `um` came back 0.05s long where
+it really runs 0.30s.
+
+**What that does to an edit.** The AI pass proposed 11 cuts on that sample and
+they were all correct as *decisions*. Five of the eleven then removed the wrong
+audio: the `um` at 0:02 survived and the tail of `Today,` was clipped instead,
+`But, but` lost the middle of the first `but` and kept both, and three more
+fillers stayed audible. The six that worked were all multi-word cuts, wide
+enough to absorb the drift. **Single-word filler cuts are the most common edit
+this app makes, and they are exactly the case that fails.** Removing the wrong
+0.3s is worse than removing nothing, because it clips a real word.
+
+The way to catch this is to re-transcribe the export and read it back. Nothing
+else does: the plan looks right, the report reads right, the seam does not
+click, and the file is the right length.
+
+**The earlier measurement saw this and scored it against the wrong thing.**
+The paragraph that used to sit here recorded that "100% of its word-to-word
+gaps are exactly zero against 90%", called it coarseness, and concluded it did
+not reach anything that mattered — because the metric was seam quality, worst
+step 0.33 against 0.30, where 1.0 is where the splice would create a click the
+source never had. That conclusion was right about seams and silent about
+placement. The envelope snap finds a quiet point near wherever it is pointed,
+so a badly placed cut still joins cleanly. A clean join in the wrong place is
+the failure this app is supposed to be incapable of.
+
+**Enabling whisper.cpp's DTW alignment does not fix it from here.**
+pywhispercpp 1.5.1 does expose it — `dtw_token_timestamps` with
+`dtw_aheads_preset=WHISPER_AHEADS_LARGE_V3_TURBO` — and switching it on
+returns byte-identical timings. DTW writes a per-token `t_dtw`, while the
+pieces `transcribe()` hands back carry their segment's `t0`/`t1`. Reaching it
+means walking `whisper_full_get_token_data` through the raw C API and mapping
+tokens back to words. That is the route to having both speed and placement,
+and it is unbuilt; `whisper_token_data` does carry `t_dtw`, so it is a day's
+work rather than a dead end.
+
+**What the default costs.** faster-whisper on `large-v3-turbo` ran the same
+sample at 3.0x realtime against whisper.cpp's 6.6x — about 23 minutes for a
+70-minute episode instead of 10 — and found the same 152 words, stutters
+included. Re-transcribing its export shows every filler gone and nothing else
+touched. Both backends now default to `large-v3-turbo`: `medium` is cheaper on
+a CPU and writes down about half the stutters, which is the one inaccuracy
+this project cannot absorb. `PODCUT_WHISPER_MODEL` still overrides.
+
+The fast backend is still there for a rough pass, with the placement caveat
+attached — `podcut doctor` prints the warning whenever it is selected:
 
 ```bash
-PODCUT_ASR_BACKEND=faster-whisper
+PODCUT_ASR_BACKEND=whisper.cpp
 ```
 
-Choosing a backend chooses its weights, because one name does not suit both:
-`large-v3-turbo` is the fastest option on the GPU and one of the slowest on a
-CPU (21 min/70m, measured above). So that variable alone switches the model
-back to `medium`; `PODCUT_WHISPER_MODEL` still overrides if you want otherwise.
-`podcut doctor` prints which backend and which weights are actually in use,
-and treats only the configured one as required.
+Its weights are 1.51 GB in ggml format; `./install.sh --fast-model` fetches
+them alongside the default's. `podcut doctor` prints which backend and which
+weights are actually in use, and treats only the configured one as required.
 
-**The costs, honestly.** The weights are 1.51 GB in ggml format, downloaded
-once by the installer (`--cpu-model` additionally fetches the CPU fallback's
-1.5 GB as insurance). whisper.cpp's word timestamps are coarser than
-faster-whisper's — 100% of its word-to-word gaps are exactly zero against 90%
-— and the cuts land at the 39th loudness percentile against the 22nd. Both are
-the same coarseness showing up twice, and neither reaches the thing that would
-matter: the worst seam step is 0.33 against 0.30, where 1.0 is the level at
-which the splice would have created a click the source never had. The
-envelope snap absorbs the rest. Nine of nine saved cuts re-apply to the new
-transcript (two matched only after punctuation was ignored — turbo writes
-`uh` where faster-whisper wrote `uh,`).
+**The lesson, since this is the second time.** The speaker-diarization
+threshold nearly got "fixed" on synthetic `say` audio that behaved the
+opposite way to real speech. This one is the mirror image: a real measurement,
+correctly taken, scored against a metric that could not see the defect. Both
+come down to the same missing step — check the output, not the plan. For
+cutting that means re-transcribing the export; the words either went away or
+they did not.
 
 On a CUDA box, set `PODCUT_DEVICE=cuda` and `PODCUT_COMPUTE_TYPE=float16` and
 the PRD's target is comfortable.
@@ -1321,15 +1382,20 @@ Known limits, in the order I would fix them:
   attach a question to the person who answered it. Section 8 has the numbers
   and why the obvious fixes do not apply. Nothing downstream depends on them,
   so this is a readability limit, not a correctness one.
-- **Import is the slow step, but it now meets the target.** About 9 minutes to
-  transcribe a 70-minute episode on the GPU and 7 more to label the voices.
-  That is down from 28 + 7: whisper.cpp with `large-v3-turbo` is both 3.1x
-  faster than the old CPU default and more faithful to the stutters (section 8
-  has the numbers). Labelling can be turned off with `PODCUT_DIARIZE=0` to get
-  the other 7 minutes back, at the cost of "who said this" on each paragraph.
-- **The AI pass is unexercised on real audio.** There is no API key here, so it
-  has only ever run against a fake client in the tests. The validation layer is
-  tested hard (52 tests), but the prompt itself has never met a real episode.
+- **Import is the slow step and no longer meets the target.** About 23
+  minutes to transcribe a 70-minute episode and 7 more to label the voices.
+  The GPU backend did it in 9, and is not the default: its word timestamps are
+  tiled and cuts made on them land beside short words (section 8). Reading the
+  timings off whisper.cpp's DTW tokens would buy back those 14 minutes and is
+  the obvious next piece of work. Labelling can be turned off with
+  `PODCUT_DIARIZE=0` to get the other 7 minutes back, at the cost of "who said
+  this" on each paragraph.
+- **The AI pass has run, but only on a 50-second sample.** It proposed 11
+  cuts on it and every one was a correct decision: fillers and stutters,
+  second take kept, deliberate repetition left alone. It has still never met a
+  real episode, and two bugs stood between it and its first real request — the
+  CLI never read the key out of the Keychain, and the forced `tool_choice` the
+  request used is rejected outright by the current models (section 7).
 
 The one question the PRD left open — **should the AI run automatically on
 import, or only when he asks?** — is settled: it stays a button. Nothing
