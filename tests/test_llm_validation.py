@@ -516,8 +516,14 @@ def test_every_object_in_the_schema_forbids_extra_keys():
 def labelled_transcript():
     from podcut.diarize import Turn, label
 
+    # A full stop where the voice changes, as speech has. Without one the
+    # whole unpunctuated stretch settles onto a single voice -- correctly, on
+    # this evidence -- and there is no legend left to check.
     tx = build_transcript(
-        [(f"w{i}", float(i), float(i) + 0.9) for i in range(12)],
+        [
+            (f"w{i}" + ("." if i in (7, 11) else ""), float(i), float(i) + 0.9)
+            for i in range(12)
+        ],
         duration=20.0, words_per_segment=6,
     )
     return label(tx, [Turn(0.0, 8.0, 0), Turn(8.0, 12.0, 1)])

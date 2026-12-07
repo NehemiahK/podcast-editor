@@ -200,32 +200,37 @@ def test_diarize_without_models_says_so_rather_than_failing(tmp_path, monkeypatc
 
 
 def long_talk(words_per_segment: int = 12) -> "object":
-    """One 12-word sentence, a word every second."""
+    """One 24-word sentence, a word every second, handed over in the middle.
+
+    Twelve words each side. A voice has to hold the floor for `MIN_RUN_WORDS`
+    to be believed inside one unpunctuated stretch, and on the real episode
+    six would not be: 39 of the 43 runs that short are artifacts.
+    """
     return build_transcript(
-        [(f"w{i}", float(i), float(i) + 0.9) for i in range(12)],
-        duration=20.0, words_per_segment=words_per_segment,
+        [(f"w{i}", float(i), float(i) + 0.9) for i in range(24)],
+        duration=30.0, words_per_segment=words_per_segment,
     )
 
 
 def test_a_sentence_holding_a_real_handover_is_split_in_two():
     tx = long_talk()
-    out = label(tx, turns((0.0, 6.0, 0), (6.0, 20.0, 1)))
+    out = label(tx, turns((0.0, 12.0, 0), (12.0, 30.0, 1)))
     assert [s.speaker for s in out.segments] == ["Speaker 2", "Speaker 1"]
     # Every word is still there, once, in order, with its own id.
     assert [i for s in out.segments for i in s.word_ids] == [w.id for w in tx.words]
 
 
 def test_the_parts_of_a_split_sentence_are_timed_from_their_own_words():
-    out = label(long_talk(), turns((0.0, 6.0, 0), (6.0, 20.0, 1)))
+    out = label(long_talk(), turns((0.0, 12.0, 0), (12.0, 30.0, 1)))
     first, second = out.segments
-    assert (first.start, first.end) == (0.0, 5.9)
-    assert (second.start, second.end) == (6.0, 11.9)
+    assert (first.start, first.end) == (0.0, 11.9)
+    assert (second.start, second.end) == (12.0, 23.9)
     assert first.end < second.start
 
 
 def test_a_few_stray_words_do_not_split_a_sentence():
     """Three words of the other voice is the boundary being approximate."""
-    tx = long_talk()
+    tx = long_talk(words_per_segment=24)
     out = label(tx, turns((0.0, 9.0, 0), (9.0, 12.0, 1), (12.0, 20.0, 0)))
     assert len(out.segments) == 1
     assert out.segments[0].speaker == "Speaker 1"
@@ -250,13 +255,25 @@ def handover_at(out) -> int:
     )
 
 
-def test_a_handover_is_moved_to_the_start_of_a_sentence():
-    """Whisper gives words contiguous times, so the start of a sentence is the
-    only honest place to put a boundary that landed mid-sentence."""
-    tx = build_transcript(
-        [(f"w{i}", i * 0.5, i * 0.5 + 0.45) for i in range(12)],
-        duration=10.0, words_per_segment=6,
-    )
+def sentences(*lengths: int, word_s: float = 0.45, step: float = 0.5):
+    """Words with a full stop ending each run of `lengths`, contiguous in time.
+
+    No audible gaps anywhere, so punctuation is the only boundary available --
+    which is the case these tests are about.
+    """
+    spec, n = [], 0
+    for length in lengths:
+        for position in range(length):
+            text = f"w{n}" + ("." if position == length - 1 else "")
+            spec.append((text, n * step, n * step + word_s))
+            n += 1
+    return build_transcript(spec, duration=n * step + 2.0, words_per_segment=6)
+
+
+def test_a_handover_inside_a_sentence_settles_onto_the_sentence_start():
+    """A change of voice two words into a sentence is the boundary being
+    approximate, not someone interrupting. The sentence goes to one voice."""
+    tx = sentences(6, 6)
     # The model puts the handover two words into the second sentence.
     out = label(tx, turns((0.0, 4.0, 0), (4.0, 10.0, 1)))
     assert handover_at(out) == 6, "it belongs at the sentence, not two words in"
@@ -264,15 +281,22 @@ def test_a_handover_is_moved_to_the_start_of_a_sentence():
     assert out.segments[1].word_ids == tuple(w.id for w in tx.words[6:])
 
 
-def test_a_handover_is_not_dragged_past_a_distant_sentence_start():
-    """Only a boundary that is nearly there is moved; about a second is the
-    limit, or a long sentence would be handed over wholesale."""
-    tx = build_transcript(
-        [(f"w{i}", float(i) * 2, float(i) * 2 + 1.8) for i in range(12)],
-        duration=30.0, words_per_segment=6,
-    )
-    out = label(tx, turns((0.0, 16.0, 0), (16.0, 30.0, 1)))
-    assert handover_at(out) == 8, "the sentence start at word 6 is 4s away"
+def test_a_long_sentence_is_not_handed_over_wholesale():
+    """The guard is how long each voice holds the floor, not how far the
+    boundary is from a full stop. Whisper sometimes stops punctuating for
+    hundreds of words, and a real handover in there has to survive."""
+    tx = sentences(24)
+    out = label(tx, turns((0.0, 5.0, 0), (5.0, 20.0, 1)))
+    assert handover_at(out) == 10, "both voices hold the floor long enough"
+
+
+def test_a_stretch_too_short_to_judge_keeps_both_voices():
+    """Two words against one is not evidence about who holds a sentence, and
+    settling on it would erase a voice the model was sure about."""
+    tx = sentences(3)
+    out = label(tx, turns((0.0, 1.1, 0), (1.1, 5.0, 1)))
+    assert {w.speaker for w in out.words} == {"Speaker 1", "Speaker 2"}
+    assert handover_at(out) == 2, "the model's own boundary stands"
 
 
 def test_labelling_never_moves_a_word_or_changes_its_time():
@@ -286,7 +310,7 @@ def test_labelling_never_moves_a_word_or_changes_its_time():
 def test_renaming_applies_the_names_to_words_and_segments():
     from podcut.diarize import rename
 
-    out = label(long_talk(), turns((0.0, 6.0, 0), (6.0, 20.0, 1)))
+    out = label(long_talk(), turns((0.0, 12.0, 0), (12.0, 30.0, 1)))
     shown = rename(out, {"1": "Dave"})
     assert {w.speaker for w in shown.words} == {"Dave", "Speaker 2"}
     assert {s.speaker for s in shown.segments} == {"Dave", "Speaker 2"}
@@ -306,10 +330,7 @@ def stub_words(monkeypatch):
     """A stub transcription, so these tests need no model and no audio."""
     import podcut.transcribe as transcribe_mod
 
-    tx = build_transcript(
-        [(f"w{i}", float(i), float(i) + 0.9) for i in range(12)],
-        duration=20.0, words_per_segment=6,
-    )
+    tx = sentences(6, 6, word_s=0.9, step=1.0)
     monkeypatch.setattr(transcribe_mod, "transcribe", lambda *a, **k: tx)
     return tx
 

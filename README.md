@@ -196,7 +196,8 @@ there is a checkbox under the gear.
 
 **The speaker names are a guess, and a useful one.** They come from the audio,
 not from anyone saying a name, so the app is reliable about *how many* voices
-there are and occasionally puts a handover a sentence early or late. Renaming
+there are and occasionally starts a paragraph a few words early or late.
+Renaming
 a voice is cosmetic in the best way: it changes nothing but what you read, and
 it tells the AI pass who you mean when you write "trim the guest's tangent".
 
@@ -878,6 +879,16 @@ come down to the same missing step — check the output, not the plan. For
 cutting that means re-transcribing the export; the words either went away or
 they did not.
 
+**And a third time, in the tests.** The handover bug in section 8 sat behind
+nine fixtures built from twelve words called `w0`…`w11`, with no punctuation
+and no pauses. Not one of them could have caught it, because the thing that
+was broken — aiming at punctuation that the fixture did not contain — had
+nothing to fail against. Two of them had gone further and pinned the broken
+behaviour in place as an assertion. Synthetic *input* is the same trap as
+synthetic audio: if the fixture does not have the property the code is
+supposed to exploit, the test passes for the wrong reason. The fixtures now
+carry full stops.
+
 On a CUDA box, set `PODCUT_DEVICE=cuda` and `PODCUT_COMPUTE_TYPE=float16` and
 the PRD's target is comfortable.
 
@@ -949,12 +960,68 @@ each handover to the nearest sentence start within 1.2s:
 | straight from the model | 8 of 36 |
 | snapped | **20 of 36** |
 
-And a sentence is only broken in two when both halves are at least four words
-(`MIN_SPLIT_WORDS`), because most label disagreements inside a sentence are
-the boundary being approximate rather than two people. Before that rule,
+And a segment is only broken in two when both halves are at least four words
+(`MIN_SPLIT_WORDS`), because most label disagreements inside one are the
+boundary being approximate rather than two people. Before that rule,
 "Do you think that was done primarily through the accessibility of his music
 or through / the storytelling?" came out as two speakers; after it, it is one
 question from one person.
+
+**That table is measuring the wrong thing, and the 70-minute episode showed
+it.** "The nearest sentence start" was implemented as the nearest *whisper
+segment* start. Those are not sentences: the real episode has 1085 segments
+against 349 sentences, and most of them do not fall at the end of one. So the
+snapping was aiming at the wrong targets, and worse, aiming at them inside a
+1.2-second window when a sentence here is 12 words and about ten seconds long.
+It could not reach a real boundary even when one existed.
+
+The symptom was visible in the transcript the whole time — 135 of 231
+handovers split a phrase that plainly continues:
+
+```
+…the director and the editors are going to || decide what fits in and what doesn't…
+…for the risk audience you know we'll try || to get the funding ready for them…
+```
+
+That is one person, labelled as two. What misled me was measuring `_snap`
+against the targets it had rather than against the audio: it was finding 26%
+of an available 29%, which reads like a component at its ceiling. It was, and
+the ceiling was the bug.
+
+Two changes, in `sentence_starts` and `_settle`. Snap to real punctuation, and
+settle each sentence onto the voice that holds it — with no window at all,
+since a window is what made this unfixable. A gap over 200ms counts as a
+boundary too, so a change of voice the audio actually corroborates survives
+however short it is.
+
+| on the 70-minute episode | shipped in 0.3.0 | now |
+|---|---|---|
+| handovers at a full stop | 25% | **39%** |
+| at a full stop or a pause | 39% | **65%** |
+| splitting a continuing phrase | 135 of 231 (58%) | **66 of 191 (34%)** |
+| handovers the audio corroborates, kept | — | **95%** |
+| words relabelled from the model | — | 2.9% |
+
+`MIN_RUN_WORDS = 10` is the one number here that is a judgement, so it was
+measured rather than picked. The model proposes 234 runs of a single voice;
+43 are under ten words, and only **4 of those 43** are bounded by a full stop
+or a pause at both ends. The rest read like this:
+
+```
+…it makes a tremendous ratio and when that that || is || frustrated it's clearly…
+```
+
+A one-word change of voice mid-phrase. Absorbing them is right. Fourteen
+would score better again (30% splitting a phrase) but starts destroying
+handovers the audio supports, dropping from 95% to 91% — so ten is where it
+stops.
+
+`MIN_SENTENCE_WORDS = 4` is deliberately a second, separate threshold.
+Sharing one would have switched settling off for half the episode, because
+the median sentence is 12 words and ten of those were needed for the run
+test. Three words split two-and-one is still no evidence of anything, which
+is a flaw this had in its first version — `_collapse` kept merging until one
+voice was left, overruling the model where there was nothing to go on.
 
 Checking for a constant offset was worth doing and found nothing: shifting
 every turn from −1s to +1s in quarter-second steps, zero is already the best
@@ -1340,8 +1407,10 @@ Plus:
   voices by talk time so "Speaker 1" is the same person every time, that a
   sentence holding a real handover is split while a few stray words are not,
   that a split sentence's halves are timed from their own words, that a
-  handover is moved to a nearby sentence start but not dragged to a distant
-  one, that a sentence split evenly keeps the voice that began it, that
+  handover inside a sentence settles onto the sentence start while a long
+  sentence is not handed over wholesale and a stretch too short to judge
+  keeps both voices, that a sentence split evenly keeps the voice that began
+  it, that
   labelling never moves a word or changes its time, and that a missing model
   degrades to no labels rather than a failed import — including that a
   missing model, a crash inside onnxruntime, and labelling turned off each
@@ -1414,12 +1483,14 @@ entirely. One audio path for the whole project, and no version coupling.
 
 Known limits, in the order I would fix them:
 
-- **Some handovers are a sentence out.** Speaker labels are in and correct
-  about how many voices there are and roughly who is who, but 16 of 36
-  handovers on the real excerpt do not land on a sentence boundary, and a few
-  attach a question to the person who answered it. Section 8 has the numbers
-  and why the obvious fixes do not apply. Nothing downstream depends on them,
-  so this is a readability limit, not a correctness one.
+- **A third of handovers are still a phrase out.** Speaker labels are correct
+  about how many voices there are and who is who, and settling them a sentence
+  at a time cut the handovers that split a continuing phrase from 58% to 34%
+  on the 70-minute episode. The remaining 34% are the diarization boundary
+  itself being approximate where there is no full stop and no pause to move
+  to; pushing harder starts destroying handovers the audio corroborates, which
+  is the worse error. Section 8 has the numbers. Nothing downstream depends on
+  a label, so this is a readability limit, not a correctness one.
 - **Import is the slow step and no longer meets the target.** About 23
   minutes to transcribe a 70-minute episode and 7 more to label the voices.
   The GPU backend did it in 9, and is not the default: its word timestamps are

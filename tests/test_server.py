@@ -620,8 +620,19 @@ def labelled(workspace):
     """The project's transcript, with two voices on it."""
     from podcut.diarize import Turn, label
 
+    from dataclasses import replace
+
     project = Project.open(workspace / "ep")
     transcript = project.load_transcript()
+    # A full stop before the handover, as speech has: labels settle a sentence
+    # at a time, so an unpunctuated run of ten words goes to one voice.
+    transcript = replace(
+        transcript,
+        words=tuple(
+            replace(w, text=w.text + ".") if w.id == 6 else w
+            for w in transcript.words
+        ),
+    )
     # Words run 1.0s to about 5.9s; hand over in the middle.
     turns = [Turn(0.0, 4.0, 0), Turn(4.0, 7.0, 1)]
     label(transcript, turns).save(project.transcript_path)

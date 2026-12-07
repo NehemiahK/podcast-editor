@@ -25,6 +25,7 @@ AI pass or the reader, which is why nothing here is allowed to fail an import.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Sequence
@@ -221,28 +222,170 @@ def speaker_at(turns: Sequence[Turn], start: float, end: float) -> int | None:
     return best
 
 
+SENTENCE_END = re.compile(r"[.?!…][\"')\]]*$")
+
+
+def sentence_starts(words: Sequence[Word]) -> set[int]:
+    """Indices where a new sentence begins, by the transcript's own punctuation.
+
+    Whisper punctuates conversational speech unevenly -- on the real episode
+    the median sentence is 12 words but the longest runs to 425, because in
+    some stretches it simply stops putting full stops in. So these are a
+    guide, not a grammar. They are still the only boundary a reader
+    recognises, and the only one worth moving a speaker label to.
+
+    This used to use the start of each whisper *segment* instead. There were
+    1085 of those against 349 real sentences, they mostly do not fall at the
+    end of a sentence, and aiming at them is what left most handovers in the
+    middle of a phrase.
+    """
+    return {0} | {
+        i
+        for i in range(1, len(words))
+        if SENTENCE_END.search(words[i - 1].text.strip())
+    }
+
+
+def _runs(items: Sequence[int], who: Callable[[int], str | None]):
+    """Consecutive items grouped by who owns them."""
+    out: list[tuple[list[int], str | None]] = []
+    for item in items:
+        key = who(item)
+        if out and out[-1][1] == key:
+            out[-1][0].append(item)
+        else:
+            out.append(([item], key))
+    return out
+
+
+def _collapse(
+    runs: list[tuple[list[int], str | None]], minimum: int
+) -> list[tuple[list[int], str | None]]:
+    """Absorb runs shorter than `minimum` into their longer neighbour.
+
+    Most of the time a few words credited to the other voice are just the
+    boundary being approximate, and acting on them would be worse than
+    ignoring them. What survives is a genuine handover.
+    """
+    while len(runs) > 1:
+        # The latest of the shortest, so that an even split keeps the voice
+        # that began rather than the one that ended.
+        n = min(range(len(runs)), key=lambda i: (len(runs[i][0]), -i))
+        if len(runs[n][0]) >= minimum:
+            break
+        left = len(runs[n - 1][0]) if n else -1
+        right = len(runs[n + 1][0]) if n + 1 < len(runs) else -1
+        into = n - 1 if left >= right else n + 1
+        runs[into] = (
+            runs[into][0] + runs[n][0] if into < n else runs[n][0] + runs[into][0],
+            runs[into][1],
+        )
+        runs.pop(n)
+        merged: list[tuple[list[int], str | None]] = []
+        for ids, key in runs:
+            if merged and merged[-1][1] == key:
+                merged[-1][0].extend(ids)
+            else:
+                merged.append((list(ids), key))
+        runs = merged
+    return runs
+
+
+MIN_RUN_WORDS = 10
+"""How long a voice must hold the floor inside one sentence to be believed.
+
+Measured on the real episode, where the model proposes 234 runs. 43 of them
+are under ten words, and only 4 of those 43 are bounded by a full stop or a
+pause at both ends -- the rest read like "when that that | is | frustrated",
+a one-word change of voice in the middle of a phrase. Raising this to ten
+absorbs them while still keeping 95% of the handovers the audio corroborates.
+Fourteen would be prettier again and starts losing real ones.
+"""
+
+MIN_SENTENCE_WORDS = 4
+"""Below this, a sentence is too short to say who holds it, so it is left be.
+
+Separate from `MIN_RUN_WORDS` on purpose. The median sentence here is 12
+words, so one shared threshold of ten would switch settling off for half of
+them; but three words split two-and-one is genuinely no evidence.
+"""
+
+MIN_PAUSE_S = 0.2
+"""A gap this long counts as a boundary, the same as a full stop does."""
+
+
+def pauses(words: Sequence[Word], least: float = MIN_PAUSE_S) -> set[int]:
+    """Indices preceded by an audible gap.
+
+    A change of voice across a real silence is corroborated by the audio, so
+    `_settle` must not be allowed to absorb it however short it is. Treating
+    the gap as a boundary is what keeps it: there is then no sentence
+    containing it for the absorbing to happen inside of.
+
+    Most word-to-word gaps here are exactly zero -- whisper hands out
+    contiguous times within a phrase -- so this finds 502 of them in 11,001
+    words, against 348 full stops.
+    """
+    return {
+        i
+        for i in range(1, len(words))
+        if words[i].start - words[i - 1].end > least
+    }
+
+
+def _settle(
+    words: Sequence[Word],
+    starts: set[int],
+    minimum: int = MIN_RUN_WORDS,
+    least: int = MIN_SENTENCE_WORDS,
+) -> list[Word]:
+    """Give each sentence to the voice that holds it.
+
+    This is the part `_snap` cannot do. A diarization boundary is accurate to
+    a few hundred milliseconds, so a change of voice lands inside a sentence
+    -- "the editors are going to | decide what fits in", which is one person
+    talking, labelled as two. Moving that boundary to the nearest sentence
+    start is the right idea, but a sentence here is 12 words and ten seconds
+    long, and `_snap` is searching a window of 1.2s. It never had anything to
+    aim at, so 58% of handovers on the real episode split a phrase in half.
+
+    So work a whole sentence at a time, with no window at all: a voice that
+    only holds a few words of it loses them to the voice around it. Genuine
+    handovers survive, including several inside one of whisper's 400-word
+    pseudo-sentences, because a real turn is longer than `minimum` -- and any
+    handover across an audible pause survives whatever its length, because
+    `pauses` makes that a boundary too.
+    """
+    out = list(words)
+    bounds = sorted(starts | pauses(words) | {0, len(out)})
+    for first, stop in zip(bounds, bounds[1:]):
+        # Splitting three words two-and-one tells you nothing about who holds
+        # them, and absorbing on that basis would overrule the model for no
+        # reason.
+        if stop - first < least:
+            continue
+        for indices, who in _collapse(
+            _runs(range(first, stop), lambda i: out[i].speaker), minimum
+        ):
+            for i in indices:
+                out[i] = replace(out[i], speaker=who)
+    return out
+
+
 SNAP_WINDOW_S = 1.2
-"""How far a handover may be moved to find the sentence boundary it belongs at."""
+"""How far a surviving handover may be moved to reach a boundary."""
 
 
 def _snap(
     words: Sequence[Word],
-    sentence_starts: set[int],
+    starts: set[int],
     window: float = SNAP_WINDOW_S,
 ) -> list[Word]:
-    """Move each handover to the sentence boundary it belongs at.
+    """Nudge a handover `_settle` kept onto the nearest boundary.
 
-    A diarization boundary is accurate to a few hundred milliseconds and
-    whisper's word times drift too, so a change of voice tends to land inside
-    a sentence -- "whether it was pre" from one speaker and "-concert" from
-    the other, which is nobody's reading of it.
-
-    There is nothing finer to aim at: whisper gives words contiguous times
-    inside a sentence, and on the real episode 90% of its word-to-word gaps
-    are exactly zero, so a pause between words mostly does not exist to snap
-    to. What does exist is the start of each sentence it heard. People hand
-    over between sentences, so that is where a boundary within a second or so
-    is moved to -- and failing that, to the longest gap nearby.
+    What is left after `_settle` is a real change of voice whose position is
+    still approximate by a word or two. Where a sentence start or a pause sits
+    within `window`, that is a better place for it than the middle of a word.
     """
     out = list(words)
     edges = [i for i in range(1, len(out)) if out[i].speaker != out[i - 1].speaker]
@@ -257,7 +400,7 @@ def _snap(
             j for j in range(low, high + 1)
             if abs(out[j].start - out[edge].start) <= window
         ]
-        sentences = [j for j in near if j in sentence_starts]
+        sentences = [j for j in near if j in starts]
         if sentences:
             best = min(sentences, key=lambda j: (abs(j - edge), j))
         else:
@@ -272,52 +415,24 @@ def _snap(
 
 
 MIN_SPLIT_WORDS = 4
-"""A sentence is only broken in two if both halves are at least this long."""
+"""A segment is only broken in two if both halves are at least this long."""
 
 
 def _shares(
     word_ids: Sequence[int], by_id: dict[int, Word]
 ) -> list[tuple[list[int], str | None]]:
-    """Split a sentence's words by voice, but only where it is worth doing.
+    """Split a whisper segment's words by voice, where it is worth doing.
 
-    Whisper pays no attention to who is talking, so one of its sentences can
+    Whisper pays no attention to who is talking, so one of its segments can
     hold a question and its answer -- labelling that by majority vote puts one
-    name on two voices. But most of the time a few words credited to the other
-    voice are just the boundary being approximate, and breaking the sentence
-    there would be worse than ignoring them. So short stretches are given to
-    the voice around them, and what survives is a genuine handover.
+    name on two voices. `_settle` has already decided the word labels by then,
+    so this mostly just follows them; it stays as the guard for a segment that
+    straddles a sentence boundary and so was settled in two halves.
     """
-    runs: list[tuple[list[int], str | None]] = []
-    for word_id in word_ids:
-        who = by_id[word_id].speaker if word_id in by_id else None
-        if runs and runs[-1][1] == who:
-            runs[-1][0].append(word_id)
-        else:
-            runs.append(([word_id], who))
-    while len(runs) > 1:
-        # The latest of the shortest, so that a sentence split evenly keeps
-        # the voice that began it rather than the one that ended it.
-        n = min(range(len(runs)), key=lambda i: (len(runs[i][0]), -i))
-        if len(runs[n][0]) >= MIN_SPLIT_WORDS:
-            break
-        # Give it to the longer neighbour, then re-join anything that matches.
-        left = len(runs[n - 1][0]) if n else -1
-        right = len(runs[n + 1][0]) if n + 1 < len(runs) else -1
-        into = n - 1 if left >= right else n + 1
-        runs[into] = (
-            sorted(runs[into][0] + runs[n][0]) if into < n
-            else sorted(runs[n][0] + runs[into][0]),
-            runs[into][1],
-        )
-        runs.pop(n)
-        merged: list[tuple[list[int], str | None]] = []
-        for ids, who in runs:
-            if merged and merged[-1][1] == who:
-                merged[-1][0].extend(ids)
-            else:
-                merged.append((list(ids), who))
-        runs = merged
-    return runs
+    return _collapse(
+        _runs(word_ids, lambda i: by_id[i].speaker if i in by_id else None),
+        MIN_SPLIT_WORDS,
+    )
 
 
 def _part(
@@ -348,8 +463,10 @@ def label(
     past the end of a turn -- inherits the previous word's speaker rather than
     becoming unlabelled, so one stray word cannot split a sentence in two.
 
-    Segments are re-cut where the voice changes, because whisper's own
-    segments ignore who is talking. Word ids and timings never change.
+    Labels are then settled a sentence at a time and the surviving handovers
+    nudged onto a boundary, and segments are re-cut where the voice changes,
+    because whisper's own segments ignore who is talking. Word ids and
+    timings never change.
     """
     if not turns:
         return transcript
@@ -365,12 +482,8 @@ def label(
         previous = who
         words.append(replace(word, speaker=who))
 
-    starts = {
-        index
-        for index, word in enumerate(words)
-        if word.id in {s.word_ids[0] for s in transcript.segments if s.word_ids}
-    }
-    words = _snap(words, starts)
+    starts = sentence_starts(words)
+    words = _snap(_settle(words, starts), starts)
     by_id = {w.id: w for w in words}
 
     segments: list[Segment] = []
