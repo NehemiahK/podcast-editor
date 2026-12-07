@@ -14,6 +14,7 @@ const el = {
   pop: $("pop"), banner: $("banner"), audio: $("audio"), detail: $("detail"),
   ask: $("ask"), instructions: $("instructions"), find: $("find"), askhint: $("askhint"),
   detailLengths: $("detail-lengths"), detailParts: $("detail-parts"),
+  voices: $("voices"),
   settings: $("settings"), gear: $("gear"), gearHome: $("gear-home"),
   keyInput: $("key"), keyState: $("key-state"), keyMsg: $("key-msg"),
   keySave: $("key-save"), keyCheck: $("key-check"), keyRemove: $("key-remove"),
@@ -295,7 +296,71 @@ async function openProject(name) {
   el.audio.src = `/api/projects/${encodeURIComponent(name)}/audio`;
   renderTranscript();
   applyPlan(await api(`/api/projects/${encodeURIComponent(name)}/plan`));
+  refreshVoices();
   el.stage.scrollTop = 0;
+}
+
+// ------------------------------------------------------------- who is talking
+//
+// Auto-detection is good and not reliable, and until now the only way to
+// correct it was PODCUT_SPEAKERS -- an environment variable, which is no use
+// to the person doing the editing. Worse, when it collapses everyone into one
+// voice the transcript shows no speaker tags at all, so there is nothing to
+// click: the way to fix it has to live somewhere that is always on screen.
+
+async function refreshVoices() {
+  if (!S.name) return;
+  try {
+    S.speakers = await api(`${P()}/speakers`);
+  } catch { return; }
+  const st = S.speakers || {};
+  if (!st.available) { el.voices.classList.add("hidden"); return; }
+  const found = st.found || 0;
+  const pinned = st.asked_for || 0;
+  el.voices.textContent = found
+    ? `${found} ${found === 1 ? "voice" : "voices"}${pinned ? " (set by you)" : ""}`
+    : "no speaker labels";
+  el.voices.classList.remove("hidden");
+  showDetail(true);
+}
+
+el.voices.onclick = () => {
+  const st = S.speakers || {};
+  const found = st.found || 0;
+  const pinned = st.asked_for || 0;
+  const body = found
+    ? `It worked out ${found}. If that is wrong, type how many people actually talk in this episode and it will label them again. Nothing you have cut will move.`
+    : "It could not tell the voices apart. Type how many people talk in this episode and it will try again, told the number. Nothing you have cut will move.";
+  modal("How many people are talking?", body,
+        // Arrow functions on purpose: a bare `onClick: relabel` is handed
+        // the click event as its first argument, which only happened to
+        // behave because a MouseEvent is not 0.
+        [{ label: "Label them again", primary: true, onClick: () => relabel() },
+         { label: "Work it out itself", onClick: () => relabel(0) },
+         { label: "Cancel", onClick: modalClose }],
+        { ask: true, value: pinned ? String(pinned) : "", placeholder: "2" });
+};
+
+async function relabel(forced) {
+  const auto = forced === 0;
+  const typed = auto ? 0 : parseInt(el.ovInput.value.trim(), 10);
+  if (!auto && (!Number.isFinite(typed) || typed < 1 || typed > 10)) {
+    say("Give a number between 1 and 10.");
+    return;
+  }
+  modalClose();
+  try {
+    const job = await post(`${P()}/relabel`, { n_speakers: auto ? 0 : typed });
+    await runJob(job, (j) => say(j.message || "working out who is speaking"));
+    // The words and their timings are untouched, so only the labels and the
+    // paragraph breaks need redrawing -- the plan and the audio stay put.
+    S.transcript = await api(`${P()}/transcript`);
+    renderTranscript();
+    applyPlan(S.plan);
+    await refreshVoices();
+    const n = (S.speakers || {}).found || 0;
+    say(n ? `${n} ${n === 1 ? "voice" : "voices"} \u2014 click a name to say who it is` : "still could not tell them apart");
+  } catch (err) { say(err.message); }
 }
 
 // ---------------------------------------------------------------- render

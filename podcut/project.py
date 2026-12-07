@@ -196,6 +196,30 @@ class Project:
             if str(v).strip()
         }
 
+    def voice_count(self) -> int:
+        """How many voices he has said are in this episode; 0 = work it out.
+
+        Kept in project.json rather than in the transcript, so re-transcribing
+        does not lose it and so re-labelling can read it back without
+        reparsing the words.
+        """
+        try:
+            value = int(self.meta.get("n_speakers", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+        return value if value > 0 else 0
+
+    def save_voice_count(self, n: int) -> None:
+        meta = self.meta
+        n = max(0, int(n))
+        if n:
+            meta["n_speakers"] = n
+        else:
+            meta.pop("n_speakers", None)
+        self.meta_path.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8"
+        )
+
     def save_speaker_names(self, names: dict[str, str]) -> None:
         cleaned = {str(k): str(v).strip() for k, v in (names or {}).items()
                    if str(v).strip()}

@@ -242,7 +242,13 @@ def speaker_state(session: Session) -> dict:
     from .diarize import position_of, summary
 
     if session.transcript is None:
-        return {"speakers": [], "names": {}, "available": diarization_available()}
+        return {
+            "speakers": [],
+            "names": {},
+            "available": diarization_available(),
+            "asked_for": session.project.voice_count(),
+            "found": 0,
+        }
     given = session.project.speaker_names()
     rows = []
     for label, seconds, words in summary(session.transcript):
@@ -258,6 +264,11 @@ def speaker_state(session: Session) -> dict:
         "speakers": rows,
         "names": display_names(session),
         "available": diarization_available(),
+        # How many voices he has pinned, 0 meaning "work it out". The window
+        # needs this to show the control in the right state, and to tell the
+        # difference between "auto found one voice" and "he said one voice".
+        "asked_for": session.project.voice_count(),
+        "found": len(rows),
     }
 
 
@@ -757,6 +768,80 @@ def create_app(
                 cleaned.pop(position, None)
         session.project.save_speaker_names(cleaned)
         return speaker_state(session)
+
+    @app.post("/api/projects/{name}/relabel")
+    def relabel_speakers(name: str, payload: dict) -> dict:
+        """Work out who is speaking again, told how many voices there are.
+
+        Auto-detection is good but not reliable -- README section 8 measured
+        it, and being told the number came out turn-for-turn identical to the
+        best auto result. The number was only reachable through
+        PODCUT_SPEAKERS, an environment variable, which is no use to the
+        person actually editing: when the labels come out wrong he has no way
+        to say so. This is that way.
+
+        Re-labelling only re-runs diarization and re-applies labels. The
+        transcript's words, ids and timings are untouched, so nothing he has
+        already cut moves, and there is no second transcription to wait for.
+        """
+        # The number is checked first, before the project is even looked at:
+        # a typo should come back as a complaint about the typo, whatever
+        # state the episode is in.
+        requested = (payload or {}).get("n_speakers", 0)
+        if isinstance(requested, bool) or not isinstance(requested, (int, float, str)):
+            raise HTTPException(400, "n_speakers must be a whole number")
+        try:
+            n_speakers = int(requested)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "n_speakers must be a whole number")
+        # An upper bound because the cost is real and a typo should not
+        # become a ten-minute clustering run on a long episode.
+        if not 0 <= n_speakers <= 10:
+            raise HTTPException(400, "n_speakers must be between 0 and 10 (0 = work it out)")
+
+        session = store.session(name)
+        if session.transcript is None:
+            raise HTTPException(409, "transcribe it first")
+
+        s = settings()
+        # Read these out here, on the request thread. Inside the job the
+        # session may already have been forgotten, and reaching back through
+        # it would be a race for no reason -- neither value changes.
+        transcript = session.transcript
+        audio_path = str(session.project.original_path)
+        project = session.project
+
+        def work(job: Job) -> None:
+            from dataclasses import replace
+
+            from .diarize import DiarizationUnavailable, diarize, label
+
+            cfg = replace(s.diarize, n_speakers=n_speakers)
+
+            def progress(frac: float, msg: str) -> None:
+                job.progress = min(0.95, frac)
+                job.message = msg
+
+            try:
+                turns = diarize(audio_path, cfg, progress)
+            except DiarizationUnavailable as exc:
+                # A plain error, not HTTPException: this runs on the job's
+                # own thread, where a response has already gone out and an
+                # HTTPException would just be swallowed as a 500-shaped
+                # nothing. start_job turns this into job.message instead.
+                raise RuntimeError(str(exc)) from exc
+
+            relabelled = label(transcript, turns)
+            relabelled.save(project.transcript_path)
+            project.save_voice_count(n_speakers)
+            store.forget(name)
+
+            found = len({w.speaker for w in relabelled.words if w.speaker})
+            job.progress = 1.0
+            job.message = f"{found} {'voice' if found == 1 else 'voices'}"
+            job.result["n_voices"] = found
+
+        return start_job("relabel", name, work).to_dict()
 
     @app.get("/api/projects/{name}/audio")
     def get_audio(name: str, request: Request) -> Response:

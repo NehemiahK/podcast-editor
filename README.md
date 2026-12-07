@@ -806,6 +806,26 @@ example uses a clustering threshold of 0.5. On the real excerpt that found
 So 0.9 is the default, and `PODCUT_SPEAKERS=2` is there for an episode where
 he knows the number and wants it fixed.
 
+That default is tuned, not universal, and the environment variable was no use
+to the person actually editing — so the number is now in the window. The
+episode's detail line carries a **"2 voices"** button (or **"no speaker
+labels"** when it found none), and clicking it asks how many people talk.
+`POST /api/projects/{name}/relabel` then re-runs **labelling only**: word
+ids, text and timings are untouched, so nothing already cut moves and there
+is no second transcription to sit through. The number is remembered in
+`project.json`, so it survives a reload and a re-transcribe.
+
+The control had to live in the detail line rather than on a speaker tag,
+because the failure it exists to fix is the one where there are no speaker
+tags: when everything collapses into a single voice the transcript renders
+none at all, leaving nothing to click.
+
+Worth knowing if you ever retune the threshold: **synthetic speech is not a
+valid test for this.** Two macOS `say` voices, which are obviously different
+to a listener, come out at 1 voice at threshold 0.9 and 3 at 0.5 — the
+opposite direction from the real episode above. Told "2", the same file is
+labelled turn for turn perfectly. Tune on real recordings only.
+
 *The handovers are the hard part, and whisper is the reason.* The model says
 who is talking to within a few hundred milliseconds, which is not good enough
 to land between two words — so a sentence would come out split as "whether it
