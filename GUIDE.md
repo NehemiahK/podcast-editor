@@ -72,8 +72,8 @@ Then click **Find cuts for me**. It reads the whole transcript and crosses thing
 out for you. Nothing is final: every suggestion is a normal cut, so you can
 hear it, keep it, or put it back one at a time.
 
-It costs about 10 cents an episode, and it only runs when you press the
-button. It never runs on its own.
+It costs about 60 cents for an hour-long episode, and it only runs when you
+press the button. It never runs on its own.
 
 The first time, the button says **Set up the AI…** instead: it needs a key
 from Anthropic, pasted in once. Everything

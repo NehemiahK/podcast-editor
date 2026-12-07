@@ -240,14 +240,26 @@ def build_user_message(
     return "\n".join(parts)
 
 
-# Roughly how many characters of prompt make one token, measured against the
-# real transcripts in this project. Deliberately on the low side, so the
-# estimate shown to the user errs high rather than low.
-CHARS_PER_TOKEN = 3.4
+# Roughly how many characters of prompt make one token. Nothing like ordinary
+# English, which runs about 4: every word is written as "[1023] word", and a
+# four-digit id costs several tokens of its own. Measured on two real runs --
+# 1.51 on a 70-minute episode, 1.94 on a 50-second clip -- and set to the low
+# end of that so the estimate errs high rather than low. The figure was 3.4
+# before anyone had billed a real episode, which is how the window came to
+# quote 12 cents for a pass that cost 61.
+CHARS_PER_TOKEN = 1.5
 
-# What a chunk's tool call costs to write back. Observed proposals are far
-# smaller; this is a ceiling, not an average.
-OUTPUT_TOKENS_PER_CHUNK = 700
+# What the answer costs to write back. This is NOT a per-chunk constant: the
+# model writes one JSON object per cut, so the output grows with how much
+# there is to cut, and a chunk that finds sixty cuts writes sixty times as
+# much as one that finds one. Measured at 3.5 output tokens per spoken word
+# over 11,001 words and 186 cuts; 4.0 to err high.
+OUTPUT_TOKENS_PER_WORD = 4.0
+
+# Short clips are all overhead -- the JSON scaffolding and a dense run of
+# cuts -- so per-word alone under-reads them. A 152-word clip wrote 1,406
+# tokens, where the per-word figure predicts 608. The floor covers that.
+OUTPUT_TOKENS_FLOOR_PER_CHUNK = 1500
 
 
 def estimate_usage(
@@ -256,14 +268,21 @@ def estimate_usage(
     """(input tokens, output tokens) the AI pass would use on this episode.
 
     Built from the actual prompts, not from a words-per-minute rule, so it
-    tracks the real chunking and the real standing rules.
+    tracks the real chunking and the real standing rules. The system prompt
+    counts too: it is billed with every chunk, and a retry re-sends the lot,
+    which is part of why CHARS_PER_TOKEN is pitched low.
     """
     chunks = chunk_transcript(transcript, cfg)
     chars = sum(
         len(build_user_message(c, len(chunks), cfg.standing_rules, instructions))
+        + len(SYSTEM_PROMPT)
         for c in chunks
     )
-    return round(chars / CHARS_PER_TOKEN), len(chunks) * OUTPUT_TOKENS_PER_CHUNK
+    out = max(
+        len(chunks) * OUTPUT_TOKENS_FLOOR_PER_CHUNK,
+        round(transcript.n_words * OUTPUT_TOKENS_PER_WORD),
+    )
+    return round(chars / CHARS_PER_TOKEN), out
 
 
 def estimate_cost_usd(

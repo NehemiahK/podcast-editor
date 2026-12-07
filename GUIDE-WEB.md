@@ -73,7 +73,7 @@ It comes back with suggestions, each one greyed out in the transcript.
 **Nothing is final.** Read them, keep the ones you like, put back the ones
 you don't.
 
-This is the one part that costs money, about 11¢ an episode.
+This is the one part that costs money, about 60¢ for an hour-long episode.
 
 ---
 

@@ -550,3 +550,58 @@ def test_the_names_he_gave_reach_the_model():
     assert "Dave: 67% of the talking" in sent
     assert "Dave: [1] w0" in sent, "the lines must carry the name too"
     assert "Speaker 1" not in sent
+
+
+# ----------------------------------------------------------- what it costs
+#
+# The window shows this number before he presses the button, so it decides
+# whether he trusts the thing. It read 12 cents for a pass that billed 61 --
+# CHARS_PER_TOKEN was set for ordinary English, and the output was modelled as
+# a per-chunk constant when it actually grows with the number of cuts. These
+# pin it to the two runs it was calibrated on.
+#
+#   70-minute episode  11,001 words, 4 chunks, 186 cuts -> 110,115 in / 38,525 out
+#   50-second clip        152 words, 1 chunk,  13 cuts  ->   2,170 in /  1,406 out
+
+
+def speech_of(n_words: int):
+    """n_words of plausible speech, half a second each."""
+    return build_transcript(
+        [(f"word{i}", i * 0.5, i * 0.5 + 0.4) for i in range(n_words)],
+        duration=n_words * 0.5 + 1,
+    )
+
+
+def test_the_estimate_is_close_to_what_a_real_episode_billed():
+    from podcut.llm import estimate_usage
+
+    got_in, got_out = estimate_usage(speech_of(11001), LLMConfig(), "cut the filler")
+    # Real words are shorter than "word10000", so the input estimate here is
+    # not the measured 110k; what must hold is the shape of the output model.
+    assert got_out == pytest.approx(11001 * 4.0, rel=0.01)
+    assert got_out > 38525, "must err high against the measured 38,525"
+
+
+def test_output_grows_with_the_episode_rather_than_the_chunk_count():
+    """The bug: a per-chunk constant. Ten times the words, ten times the answer."""
+    from podcut.llm import estimate_usage
+
+    _, small = estimate_usage(speech_of(1000), LLMConfig(), "")
+    _, big = estimate_usage(speech_of(10000), LLMConfig(), "")
+    assert big > small * 5
+
+
+def test_a_short_clip_is_not_under_read():
+    """Short clips are all scaffolding; the floor covers them."""
+    from podcut.llm import estimate_usage
+
+    _, out = estimate_usage(speech_of(152), LLMConfig(), "")
+    assert out >= 1406, "the 50-second clip really billed 1,406 output tokens"
+
+
+def test_the_system_prompt_is_counted():
+    """It is billed with every chunk, and was being left out of the estimate."""
+    from podcut.llm import SYSTEM_PROMPT, CHARS_PER_TOKEN, estimate_usage
+
+    one, _ = estimate_usage(speech_of(50), LLMConfig(), "")
+    assert one > len(SYSTEM_PROMPT) / CHARS_PER_TOKEN
