@@ -267,7 +267,7 @@ cat <<EOF
   Episodes are kept in $PROJECTS.
 
   For AI suggestions, open the app, click the gear, and paste an
-  Anthropic API key. About 10¢ an episode. Everything else — writing
+  Anthropic API key. About 60¢ an hour-long episode. Everything else — writing
   out the words, cutting, saving — works without one, and offline.
 
 EOF

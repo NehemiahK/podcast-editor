@@ -229,9 +229,13 @@ open episode next to each choice:
 
 | | Per 70-minute episode | |
 |---|---|---|
-| Quick | under 1¢ | Catches obvious filler, misses subtler repeats |
-| **Recommended** | **about 11¢** | The default. Use this unless you have a reason not to |
-| Most careful | about 22¢ | Best judgement on what is worth keeping, slower |
+| Quick | about 3¢ | Catches obvious filler, misses subtler repeats |
+| **Recommended** | **about 60¢** | The default. Use this unless you have a reason not to |
+| Most careful | about $1.20 | Best judgement on what is worth keeping, slower |
+
+Those are measured, on a real 70-minute episode that produced 186 cuts: the
+pass billed 110,115 input and 38,525 output tokens. They used to read 1¢, 11¢
+and 22¢, which was the estimator talking to itself -- see section 7.
 
 Everything else — writing out the words, cutting, playing, saving — works
 without a key and without the internet. With no key saved, the box becomes a
@@ -579,6 +583,40 @@ rather than two.
 The standing rules live in `podcut/config.py` as `DEFAULT_STANDING_RULES`, or
 point `PODCUT_STANDING_RULES_FILE` at a text file. They already include a rule
 about Hebrew words — see below.
+
+### What it costs, and how the estimate got it wrong
+
+The window quotes a price before he presses the button. For a long time it
+quoted **12¢ for a pass that billed 61¢** — five times under, always in the
+expensive direction. Both halves of `estimate_usage` were wrong, and neither
+could have been caught without billing a real episode.
+
+**Input.** `CHARS_PER_TOKEN` was 3.4, which is about right for English prose
+and nothing like right for this prompt. Every word goes over as `[1023] word`,
+and a four-digit id is several tokens on its own, so the real figure is **1.5**
+— measured at 1.51 on the 70-minute episode and 1.94 on a 50-second clip. The
+system prompt was also left out of the count entirely, though it is billed with
+every chunk.
+
+**Output.** This was the bigger error: `OUTPUT_TOKENS_PER_CHUNK = 700`, a
+constant, against a measured **9,631 per chunk**. Output is not per-chunk at
+all. The model writes one JSON object per cut, so it grows with how much there
+is to cut — 186 cuts on that episode. It is now `max(words x 4.0, chunks x
+1500)`: per-word because that is what it tracks, with a floor because a short
+clip is mostly scaffolding and a dense run of cuts, and the per-word figure
+alone under-reads it.
+
+Against the two real runs the estimate now comes out 9% and 12% high, which is
+the direction it should err:
+
+| | words | billed | quoted before | quoted now |
+|---|---|---|---|---|
+| 70-minute episode | 11,001 | $0.61 | $0.12 | $0.66 |
+| 50-second clip | 152 | $0.019 | $0.004 | $0.021 |
+
+Two numbers from one episode is not a calibration, and the per-cut rate is the
+part most likely to move: a tighter edit writes less. If the quoted figure
+drifts again, that is the term to re-measure.
 
 ---
 
