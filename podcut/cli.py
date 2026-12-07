@@ -320,7 +320,14 @@ def cmd_report(args: argparse.Namespace) -> int:
     transcript = project.load_transcript()
     edl = project.load_edl()
 
-    removals, regions, skipped = plan_removals(edl.cuts, transcript, settings.splice)
+    # With the envelope, because every other caller plans with it -- the
+    # window, `render` and `joins`. Without it this printed a different
+    # duration and different spans than the export would actually use (0:40
+    # against 0:42 on a 50-second sample), so the one command whose whole job
+    # is to say what will happen was the one saying something else.
+    removals, regions, skipped = plan_removals(
+        edl.cuts, transcript, settings.splice, project.load_envelope()
+    )
     out_len = edited_duration(regions, settings.splice)
 
     say(f"{project.root.name}: {hms(transcript.duration)} -> {hms(out_len)}"

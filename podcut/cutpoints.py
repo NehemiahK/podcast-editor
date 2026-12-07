@@ -128,6 +128,21 @@ def cut_bounds(cut: Cut, transcript: Transcript) -> tuple[float, float]:
     return low, high
 
 
+def cut_speech(cut: Cut, transcript: Transcript) -> tuple[float, float]:
+    """The audio the cut is actually about: first word's start to last word's end.
+
+    `cut_bounds` gives the room a cut may use; this gives what has to go. The
+    two are different whenever there is a pause beside the words being removed,
+    which is most of the time.
+    """
+    first = transcript.position(cut.start_word_id)
+    last = transcript.position(cut.end_word_id)
+    return (
+        transcript.word_at_position(first).start,
+        transcript.word_at_position(last).end,
+    )
+
+
 def pad_interval(low: float, high: float, cfg: SpliceConfig) -> Interval | None:
     """Apply tail/lead-in padding inside the bounds. None if nothing is left."""
     start = low + cfg.tail_s
@@ -202,8 +217,18 @@ def cuts_to_intervals(
             skipped.append((cut, f"gap of {(high - low) * 1000:.0f}ms is too small to cut"))
             continue
 
-        start = snap_to_quiet(padded.start, low, padded.end, envelope, cfg.snap_window_s)
-        end = snap_to_quiet(padded.end, start, high, envelope, cfg.snap_window_s)
+        # Each boundary may only move outwards, into the pause on its own side.
+        # Letting the start search the whole cut looks reasonable and is not: a
+        # short word fits entirely inside the +/-250ms window, so the quietest
+        # moment near the start of the cut is the silence AFTER the word, and
+        # the start snaps past the very thing being removed. On a real episode
+        # that left "what?" untouched (word 20.16-20.48, removal 20.47-20.63)
+        # while the review screen showed it struck through.
+        speech_start, speech_end = cut_speech(cut, transcript)
+        start_ceiling = max(low, min(padded.start, speech_start))
+        end_floor = min(high, max(padded.end, speech_end))
+        start = snap_to_quiet(padded.start, low, start_ceiling, envelope, cfg.snap_window_s)
+        end = snap_to_quiet(padded.end, max(start, end_floor), high, envelope, cfg.snap_window_s)
 
         if end - start < cfg.min_cut_s:
             # Snapping moved the two points towards each other until almost

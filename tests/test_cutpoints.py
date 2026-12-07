@@ -216,8 +216,11 @@ def test_a_cut_with_no_room_at_all_is_skipped_and_reported():
 def test_a_cut_in_a_tight_gap_still_happens_with_scaled_padding():
     """A 90ms gap cannot take the full 100ms of padding, but is still cuttable.
 
-    Padding scales down proportionally rather than the cut being refused: the
-    two kept words each keep 70% of their padding and the middle 20ms goes.
+    Padding scales down proportionally rather than the cut being refused, and
+    the word still goes in one piece. The padding used to win here, leaving a
+    20ms hole in the middle of a 30ms word and a fragment either side of it;
+    the whole word goes now, because a boundary may not move inside the speech
+    it was asked to remove.
     """
     transcript = build_transcript(
         [("one", 1.0, 1.4), ("um", 1.43, 1.46), ("two", 1.49, 1.9)], duration=3.0
@@ -225,7 +228,7 @@ def test_a_cut_in_a_tight_gap_still_happens_with_scaled_padding():
     intervals, skipped = cuts_to_intervals([cut(2, 2)], transcript, CFG)
     assert skipped == []
     assert len(intervals) == 1
-    assert intervals[0].duration == pytest.approx(CFG.min_cut_s)
+    assert intervals[0].start <= 1.43 and intervals[0].end >= 1.46
     # Still inside the bounds, so neither neighbour is clipped.
     assert intervals[0].start >= 1.4
     assert intervals[0].end <= 1.49
@@ -465,3 +468,56 @@ def test_a_snapped_silence_trim_still_shortens_the_pause():
     kept = sum(r.duration for r in regions)
     assert kept < transcript.duration
     assert trims[0].duration > 0
+
+
+# ------------------------------------------------- snapping may only widen
+#
+# The snap looks for a quiet moment within +/-snap_window_ms of each boundary.
+# A short word fits entirely inside that window, so the quietest moment near
+# the START of a cut is the silence AFTER the word. The start used to snap
+# there, sliding the cut off the thing it was asked to remove while the review
+# screen went on showing the word struck through. Caught on a real episode:
+# "what?" at 20.16-20.48 planned as a removal of 20.47-20.63.
+
+
+def speech_envelope(words, seconds: float = 10.0, hop_s: float = 0.005) -> Envelope:
+    """Loud where the words are, quiet in between -- like real speech."""
+    rms = np.full(int(seconds / hop_s), 0.01, dtype=np.float32)
+    for _, start, end in words:
+        rms[int(start / hop_s):int(end / hop_s)] = 1.0
+    return Envelope(rms, hop_s=hop_s)
+
+
+def test_snapping_never_slides_a_cut_off_a_short_word():
+    words = [("and", 1.00, 1.12), ("what", 1.16, 1.48), ("what", 1.64, 1.92)]
+    transcript = build_transcript(words, duration=10.0)
+    intervals, skipped = cuts_to_intervals(
+        [cut(2, 2)], transcript, CFG, speech_envelope(words)
+    )
+    assert skipped == []
+    assert len(intervals) == 1
+    # The whole word goes, not the silence beside it.
+    assert intervals[0].start <= 1.16, "start snapped past the word"
+    assert intervals[0].end >= 1.48, "end snapped back inside the word"
+
+
+def test_snapping_still_widens_into_the_surrounding_pause():
+    """The point of snapping is intact: the boundaries sit in the quiet."""
+    words = [("one", 1.00, 1.40), ("um", 1.80, 2.05), ("two", 2.45, 2.90)]
+    transcript = build_transcript(words, duration=10.0)
+    intervals, _ = cuts_to_intervals(
+        [cut(2, 2)], transcript, CFG, speech_envelope(words)
+    )
+    start, end = intervals[0].start, intervals[0].end
+    assert start <= 1.80 and end >= 2.05       # covers the word
+    assert start > 1.40 and end < 2.45         # does not touch the neighbours
+
+
+def test_a_boundary_may_not_cross_into_a_kept_word():
+    """The hard bound still wins over covering the speech."""
+    words = [("one", 1.00, 1.40), ("um", 1.40, 1.70), ("two", 1.70, 2.10)]
+    transcript = build_transcript(words, duration=10.0)
+    intervals, _ = cuts_to_intervals(
+        [cut(2, 2)], transcript, CFG, speech_envelope(words)
+    )
+    assert intervals[0].start >= 1.40 and intervals[0].end <= 1.70
