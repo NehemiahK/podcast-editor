@@ -92,6 +92,103 @@ def _strict(schema: dict) -> dict:
 CUTS_SCHEMA = _strict(CUTS_TOOL["input_schema"])
 
 
+REGIONS_TOOL = {
+    "name": "report_regions",
+    "description": (
+        "Report whole passages of the episode that are worth cutting. Each is an "
+        "inclusive range of word ids taken from the transcript you were shown. "
+        "Report an empty list if the episode should keep everything."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "regions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "start_word_id": {
+                            "type": "integer",
+                            "description": "First word of the passage, inclusive.",
+                        },
+                        "end_word_id": {
+                            "type": "integer",
+                            "description": "Last word of the passage, inclusive.",
+                        },
+                        "reason": {
+                            "type": "string",
+                            "enum": [
+                                "tangent", "digression", "repetition",
+                                "dead_end", "instruction",
+                            ],
+                            "description": (
+                                "'repetition' when the passage says again what the "
+                                "episode already said. 'dead_end' when a thought is "
+                                "started and abandoned. 'instruction' only when the "
+                                "user's episode instructions asked for this removal."
+                            ),
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": (
+                                "A short phrase naming what this passage is about, shown "
+                                "to the user so he can decide without listening, e.g. "
+                                "\"a tangent about ticket prices\" or \"retells the "
+                                "Poland story from earlier\"."
+                            ),
+                        },
+                    },
+                    "required": ["start_word_id", "end_word_id", "reason", "note"],
+                },
+            }
+        },
+        "required": ["regions"],
+    },
+}
+
+REGIONS_PROMPT = """\
+You are the editing assistant for an audio-only podcast. You decide WHAT to
+cut. You never decide how to cut it: deterministic code widens your ranges to
+whole sentences, converts them into audio edits, and crossfades the joins.
+
+You are NOT looking for filler words, "um"s, or stutters. Something else
+removes those. You are looking for PASSAGES THE EPISODE IS BETTER WITHOUT:
+
+* a tangent that goes nowhere and does not come back
+* a digression off the subject of the episode
+* a passage that says again what has already been said
+* a thought that is started, abandoned, and restarted
+
+You will be shown part of a transcript as numbered words grouped into lines:
+
+    [1023] so [1024] um [1025] what [1026] I [1027] wanted
+
+Rules you must follow:
+
+* Only ever use word ids that appear in the transcript you were shown. Never
+  invent, guess, or extrapolate an id.
+* A passage is worth proposing only if it is at least a few sentences long.
+  Never propose a single word or a part of a sentence -- that is the other
+  pass's job, and a range that small will be rejected.
+* Ranges are inclusive and must not overlap each other.
+* Begin and end on a sentence boundary. Code will widen your range to whole
+  sentences anyway, so a range that starts mid-sentence will take the rest of
+  that sentence with it.
+* Propose FEW. A handful of real passages across the whole episode is a good
+  answer; twenty is almost certainly wrong. Nothing at all is a valid answer
+  and often the right one.
+* Never cut a story, a joke, or an argument because it is long. Length is not
+  a reason. Only cut what the episode is genuinely better without.
+* You are removing audio of a real person speaking. The user reviews every
+  passage you propose, and he is cutting his own work -- a wrong proposal he
+  has to notice and reject costs him more trust than a missed one. When
+  unsure, leave it in.
+"""
+
+REGIONS_SCHEMA = _strict(REGIONS_TOOL["input_schema"])
+
+
+
 SYSTEM_PROMPT = """\
 You are the editing assistant for an audio-only podcast. You decide WHAT to cut.
 You never decide how to cut it: deterministic code converts your word ranges
@@ -118,6 +215,17 @@ The user reviews every cut you propose before anything is exported, so a
 missed cut costs him a few seconds and a wrong cut costs him his trust in the
 tool. Bias towards caution.
 """
+
+
+#: The two passes. "tidy" removes filler words and stutters, which is accurate
+#: but splices mid-phrase: 177 of 186 cuts on the real episode had no pause on
+#: either side, and that is what made the export sound choppy. "regions"
+#: removes whole passages, widened to whole sentences, so the splice lands in
+#: the 220ms pause a sentence boundary actually has.
+PASSES = {
+    "tidy": (SYSTEM_PROMPT, CUTS_SCHEMA, "cuts"),
+    "regions": (REGIONS_PROMPT, REGIONS_SCHEMA, "regions"),
+}
 
 
 @dataclass
@@ -300,12 +408,21 @@ def propose_cuts(
     progress: ProgressFn | None = None,
     client=None,
     speaker_names: dict[str, str] | None = None,
+    mode: str = "regions",
 ) -> LLMResult:
     """Run the AI pass over the whole transcript and return validated cuts.
 
     `speaker_names` are the names he has given the voices. They are applied to
     what the model reads, so that naming someone in the instructions works.
+
+    `mode` picks which pass runs; see `PASSES`. "regions" proposes whole
+    passages and is the default, because it is the one whose cuts land in a
+    pause. "tidy" is the old filler-and-stutter pass, kept because it saves
+    2:15 on a 70-minute episode, and off by default because it does not.
     """
+    if mode not in PASSES:
+        raise ValueError(f"unknown pass {mode!r}; expected one of {sorted(PASSES)}")
+    prompt, schema, payload_key = PASSES[mode]
     if client is None:
         import anthropic
 
@@ -349,9 +466,9 @@ def propose_cuts(
             response = client.messages.create(
                 model=cfg.model,
                 max_tokens=cfg.max_tokens,
-                system=SYSTEM_PROMPT,
+                system=prompt,
                 output_config={
-                    "format": {"type": "json_schema", "schema": CUTS_SCHEMA}
+                    "format": {"type": "json_schema", "schema": schema}
                 },
                 messages=messages,
             )
@@ -360,7 +477,7 @@ def propose_cuts(
                 in_tokens += getattr(usage, "input_tokens", 0) or 0
                 out_tokens += getattr(usage, "output_tokens", 0) or 0
 
-            payload, shape_error = extract_tool_payload(response)
+            payload, shape_error = extract_tool_payload(response, payload_key)
             if shape_error is None:
                 all_raw.extend(payload)
                 break
@@ -403,7 +520,7 @@ def propose_cuts(
             ]
 
     accepted, validation_rejections = validate_cuts(
-        all_raw, transcript, cfg.max_cut_seconds, source="ai"
+        all_raw, transcript, cfg.max_cut_seconds, source="ai", mode=mode
     )
     rejections.extend(validation_rejections)
     merged = merge_overlapping(accepted, transcript)
@@ -421,8 +538,8 @@ def propose_cuts(
     )
 
 
-def _cuts_from(payload) -> tuple[list[dict], str | None]:
-    """Validate the decoded answer and return its cuts list."""
+def _cuts_from(payload, key: str = "cuts") -> tuple[list[dict], str | None]:
+    """Validate the decoded answer and return its list of spans."""
     if isinstance(payload, str):
         try:
             payload = json.loads(payload)
@@ -430,15 +547,17 @@ def _cuts_from(payload) -> tuple[list[dict], str | None]:
             return [], f"the answer was not valid JSON ({exc})"
     if not isinstance(payload, dict):
         return [], f"the answer was {type(payload).__name__}, expected an object"
-    if "cuts" not in payload:
-        return [], "the answer has no 'cuts' key"
-    cuts = payload["cuts"]
+    if key not in payload:
+        return [], f"the answer has no {key!r} key"
+    cuts = payload[key]
     if not isinstance(cuts, list):
-        return [], f"'cuts' was {type(cuts).__name__}, expected a list"
+        return [], f"{key!r} was {type(cuts).__name__}, expected a list"
     return cuts, None
 
 
-def extract_tool_payload(response) -> tuple[list[dict], str | None]:
+def extract_tool_payload(
+    response, key: str = "cuts"
+) -> tuple[list[dict], str | None]:
     """Pull the cuts list out of a response.
 
     The model answers with JSON in a text block, because the request pins the
@@ -453,14 +572,14 @@ def extract_tool_payload(response) -> tuple[list[dict], str | None]:
     for block in blocks:
         btype = getattr(block, "type", None)
         if btype == "tool_use":
-            if getattr(block, "name", None) != TOOL_NAME:
+            if getattr(block, "name", None) not in (TOOL_NAME, REGIONS_TOOL["name"]):
                 continue
-            return _cuts_from(getattr(block, "input", None))
+            return _cuts_from(getattr(block, "input", None), key)
         if btype == "text":
             text = getattr(block, "text", None) or ""
             if not text.strip():
                 continue
-            return _cuts_from(text)
+            return _cuts_from(text, key)
 
     stop = getattr(response, "stop_reason", None)
     if stop == "max_tokens":

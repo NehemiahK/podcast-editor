@@ -119,3 +119,186 @@ def test_format_lines_can_be_limited_to_a_window():
     text = transcript.format_lines(4, 6)
     shown = {int(tok[1:-1]) for tok in text.split() if tok.startswith("[")}
     assert shown == {4, 5, 6}
+
+
+# -- the regions pass -------------------------------------------------------
+#
+# The word-level pass is accurate but splices mid-phrase: on the 70-minute
+# episode 177 of its 186 cuts had no pause on either side, which is what made
+# the export sound choppy. The regions pass exists to cut whole passages, and
+# these are the rules that make its splices land in a pause rather than
+# between two coarticulated words.
+
+
+def speech(text: str, word_s: float = 0.4, gap_s: float = 0.1):
+    """A transcript from a sentence of prose, contiguous in time."""
+    from .conftest import build_transcript
+
+    spec, t = [], 1.0
+    for word in text.split():
+        spec.append((word, t, t + word_s))
+        t += word_s + gap_s
+    return build_transcript(spec, words_per_segment=6)
+
+
+# Three sentences: 4 words, then 14, then 4. The middle one is longer than
+# MIN_REGION_WORDS so that widening has something it is allowed to keep.
+SENTENCES = " ".join(
+    ["w1 w2 w3 w4."]
+    + [" ".join(f"w{i}" for i in range(5, 18)) + " w18."]
+    + ["w19 w20 w21 w22."]
+)
+
+
+def test_a_region_is_widened_to_whole_sentences():
+    """Widening is what puts the join in the pause at the end of a sentence."""
+    from podcut.edl import validate_cuts
+
+    tx = speech(SENTENCES)
+    # The model names the middle of the second sentence, words 7 to 9.
+    accepted, rejected = validate_cuts(
+        [{"start_word_id": 8, "end_word_id": 10, "reason": "tangent", "note": "x"}],
+        tx, 180.0, mode="regions",
+    )
+    assert rejected == []
+    assert len(accepted) == 1
+    # Widened out to the whole middle sentence, ids 5..18.
+    assert (accepted[0].start_word_id, accepted[0].end_word_id) == (5, 18)
+
+
+def test_a_region_too_short_to_be_a_passage_is_refused():
+    """A three-word region would splice mid-phrase, which is the thing the
+    regions pass exists to avoid -- so the floor is enforced, not requested."""
+    from podcut.edl import validate_cuts
+
+    tx = speech(SENTENCES)
+    accepted, rejected = validate_cuts(
+        [{"start_word_id": 1, "end_word_id": 2, "reason": "tangent", "note": "x"}],
+        tx, 180.0, mode="regions",
+    )
+    assert accepted == []
+    assert [r.code for r in rejected] == ["too_small"]
+
+
+def test_a_filler_reason_is_not_accepted_from_the_regions_pass():
+    from podcut.edl import validate_cuts
+
+    tx = speech(SENTENCES)
+    accepted, rejected = validate_cuts(
+        [{"start_word_id": 5, "end_word_id": 18, "reason": "filler", "note": "x"}],
+        tx, 180.0, mode="regions",
+    )
+    assert accepted == []
+    assert [r.code for r in rejected] == ["bad_reason"]
+
+
+def test_the_user_s_own_instruction_still_gets_through_the_regions_pass():
+    """"Cut the bit about the tickets" is a passage reason whoever said it."""
+    from podcut.edl import validate_cuts
+
+    tx = speech(SENTENCES)
+    accepted, _ = validate_cuts(
+        [{"start_word_id": 5, "end_word_id": 18, "reason": "instruction", "note": "x"}],
+        tx, 180.0, mode="regions",
+    )
+    assert len(accepted) == 1
+
+
+def test_which_pass_a_cut_came_from_is_read_off_its_reason():
+    """Not stored as a field, so every EDL written before the two passes
+    existed still loads and still groups correctly."""
+    from podcut.edl import Cut, is_tidy
+
+    assert is_tidy(Cut.new(1, 1, "ai", "filler"))
+    assert is_tidy(Cut.new(1, 1, "ai", "retake"))
+    assert not is_tidy(Cut.new(1, 9, "ai", "tangent"))
+    assert not is_tidy(Cut.new(1, 9, "ai", "digression"))
+
+
+# ---------------------------------------------------------------------------
+# a suggestion is not a cut
+#
+# The passage pass proposes; it does not act. Dropping a minute of someone's
+# episode on the model's word is too big a thing to do unasked, so a region
+# arrives marked and removes nothing until he says yes.
+
+
+def test_a_suggested_region_removes_nothing_until_it_is_accepted():
+    from podcut.edl import validate_cuts
+
+    tx = speech(SENTENCES)
+    accepted, _ = validate_cuts(
+        [{"start_word_id": 5, "end_word_id": 18, "reason": "tangent", "note": "x"}],
+        tx, 180.0, mode="regions",
+    )
+    assert accepted[0].proposed is True
+    assert accepted[0].enabled is False
+
+
+def test_the_filler_pass_still_applies_itself():
+    """He pressed that button, and one button puts the whole group back."""
+    from podcut.edl import validate_cuts
+
+    tx = speech(SENTENCES)
+    accepted, _ = validate_cuts(
+        [{"start_word_id": 6, "end_word_id": 6, "reason": "filler", "note": "uh"}],
+        tx, 180.0, mode="tidy",
+    )
+    assert accepted[0].proposed is False
+    assert accepted[0].enabled is True
+
+
+def test_a_region_the_user_asked_for_is_still_a_suggestion():
+    """He asked for the subject to go, not for this exact passage: the
+    boundaries are still the model's guess, so he still gets to hear them."""
+    from podcut.edl import validate_cuts
+
+    tx = speech(SENTENCES)
+    accepted, _ = validate_cuts(
+        [{"start_word_id": 5, "end_word_id": 18, "reason": "instruction"}],
+        tx, 180.0, mode="regions",
+    )
+    assert accepted[0].proposed is True
+
+
+def test_answering_a_suggestion_either_way_settles_it():
+    """A suggestion he turned down must not come back asking again."""
+    from podcut.edl import Cut, EDL
+
+    for answer in (True, False):
+        cut = Cut.new(1, 4, "ai", "tangent", enabled=False, proposed=True)
+        edl = EDL(cuts=[cut])
+        assert edl.set_enabled(cut.id, answer)
+        assert edl.cuts[0].proposed is False
+        assert edl.cuts[0].enabled is answer
+
+
+def test_an_edl_written_before_suggestions_existed_loads_as_decided():
+    from podcut.edl import Cut
+
+    old = {"id": "abc", "start_word_id": 1, "end_word_id": 2,
+           "source": "ai", "reason": "filler", "enabled": True}
+    assert Cut.from_dict(old).proposed is False
+
+
+def test_a_suggestion_survives_a_round_trip_through_json(tmp_path):
+    from podcut.edl import Cut, EDL
+
+    edl = EDL(cuts=[Cut.new(1, 4, "ai", "tangent", enabled=False, proposed=True)])
+    path = tmp_path / "edl.json"
+    edl.save(path)
+    assert EDL.load(path).cuts[0].proposed is True
+
+
+def test_merging_never_silently_stops_cutting_what_he_cut():
+    """A suggestion next to his own cut must not switch his cut off."""
+    from podcut.edl import Cut, merge_overlapping
+
+    tx = speech(SENTENCES)
+    sugg = Cut.new(5, 12, "ai", "tangent", enabled=False, proposed=True)
+    mine = Cut.new(13, 18, "user", "other")
+    merged = merge_overlapping([sugg, mine], tx)
+    assert len(merged) == 1
+    assert merged[0].enabled is True
+    # And it is no longer a question: half of it is already his decision.
+    assert merged[0].proposed is False

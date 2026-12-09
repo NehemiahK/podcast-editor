@@ -61,11 +61,17 @@
     <textarea id="instructions" rows="2"
       placeholder="Cut the false starts and anywhere I repeat myself. Leave the jokes."></textarea>
     <div class="askrow">
-      <button id="find" class="primary">Find cuts for me</button>
+      <button id="find" class="primary"
+        title="Marks passages worth cutting. Nothing is removed until you say so."
+        >Suggest cuts for me</button>
+      <button id="tidy" title="Remove &ldquo;um&rdquo;, &ldquo;uh&rdquo; and repeated words">Tidy filler words</button>
       <span id="askhint"></span>
     </div>
   </section>
-  <div id="doc"></div>
+  <div id="layout">
+    <aside id="outline" class="hidden" aria-label="Jump to a part of the episode"></aside>
+    <div id="doc"></div>
+  </div>
 </main>
 
 <div id="pop"></div>

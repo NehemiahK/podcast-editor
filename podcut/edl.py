@@ -13,11 +13,54 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable, Literal
 
-from .transcript import Transcript
+from .transcript import Transcript, whole_sentences
 
 Source = Literal["ai", "user"]
 Reason = Literal["filler", "retake", "instruction", "other"]
-REASONS: tuple[str, ...] = ("filler", "retake", "instruction", "other")
+REASONS: tuple[str, ...] = (
+    # the "tidy" pass: single words and stutters
+    "filler", "retake", "other",
+    # the "regions" pass: whole passages
+    "tangent", "digression", "repetition", "dead_end",
+    # either pass, when the user's own instructions asked for it
+    "instruction",
+)
+
+TIDY_REASONS = frozenset({"filler", "retake", "other"})
+"""Reasons that come from the word-level pass. See `is_tidy`."""
+
+REGION_REASONS = frozenset({"tangent", "digression", "repetition", "dead_end"})
+"""Reasons that come from the passage-level pass."""
+
+MIN_REGION_WORDS = 12
+"""A region shorter than this is not a passage, so it is refused.
+
+Not about choppiness -- widening to whole sentences already fixes that, for a
+region of any length. This guards against the opposite risk that widening
+introduces: a model that names two or three words has almost certainly spotted
+a word-level tidy edit, and widening *that* would delete a whole sentence it
+never intended to touch. So a small proposal is refused rather than amplified.
+The median sentence on the real episode is 12 words, which is where the number
+comes from.
+"""
+
+
+def is_proposal(cut: "Cut") -> bool:
+    """Is this cut still waiting for him to say yes or no?
+
+    The passage pass suggests; it does not cut. A proposal is marked in the
+    transcript and costs nothing: it is not in the edit until he says so.
+    """
+    return cut.proposed
+
+
+def is_tidy(cut: "Cut") -> bool:
+    """Did this cut come from the filler-and-stutter pass?
+
+    Read off the reason rather than stored as its own field, so that every EDL
+    written before the two passes existed still loads and still groups right.
+    """
+    return cut.reason in TIDY_REASONS
 
 
 @dataclass(frozen=True)
@@ -29,6 +72,14 @@ class Cut:
     reason: str
     note: str = ""
     enabled: bool = True
+    proposed: bool = False
+    """Suggested, not yet decided. Separate from `enabled` on purpose.
+
+    `enabled` answers "does this come out of the audio". `proposed` answers
+    "has he looked at it yet". Collapsing the two would make a suggestion he
+    has not seen indistinguishable from one he has read and turned down, and
+    the turned-down one would keep asking.
+    """
 
     @staticmethod
     def new(
@@ -38,6 +89,7 @@ class Cut:
         reason: str,
         note: str = "",
         enabled: bool = True,
+        proposed: bool = False,
     ) -> "Cut":
         return Cut(
             id=uuid.uuid4().hex[:12],
@@ -47,6 +99,7 @@ class Cut:
             reason=reason,
             note=note,
             enabled=enabled,
+            proposed=proposed,
         )
 
     def to_dict(self) -> dict:
@@ -58,6 +111,7 @@ class Cut:
             "reason": self.reason,
             "note": self.note,
             "enabled": self.enabled,
+            "proposed": self.proposed,
         }
 
     @classmethod
@@ -70,6 +124,9 @@ class Cut:
             reason=d.get("reason", "other"),
             note=d.get("note", ""),
             enabled=bool(d.get("enabled", True)),
+            # Absent in every EDL written before suggestions existed, and those
+            # cuts were all decided, so False is the right default.
+            proposed=bool(d.get("proposed", False)),
         )
 
 
@@ -97,9 +154,10 @@ class EDL:
         self.cuts.append(cut)
 
     def set_enabled(self, cut_id: str, enabled: bool) -> bool:
+        """Switch a cut on or off. Either answer settles a proposal."""
         for i, c in enumerate(self.cuts):
             if c.id == cut_id:
-                self.cuts[i] = replace(c, enabled=enabled)
+                self.cuts[i] = replace(c, enabled=enabled, proposed=False)
                 return True
         return False
 
@@ -171,6 +229,12 @@ def merge_overlapping(cuts: Iterable[Cut], transcript: Transcript) -> list[Cut]:
                 end_word_id=end_word_id,
                 source="user" if "user" in (prev.source, cut.source) else prev.source,
                 note="; ".join(dict.fromkeys(notes)),
+                # Two rules, both one-way. An enabled cut wins, so merging can
+                # never silently stop removing something somebody asked to
+                # remove; and the merged cut is only still a question if both
+                # halves were, so an answered cut is never asked about again.
+                enabled=prev.enabled or cut.enabled,
+                proposed=prev.proposed and cut.proposed,
             )
         else:
             out.append(cut)
@@ -182,6 +246,7 @@ def validate_cuts(
     transcript: Transcript,
     max_cut_seconds: float,
     source: Source = "ai",
+    mode: str = "tidy",
 ) -> tuple[list[Cut], list[Rejection]]:
     """Turn raw proposed cuts into Cut objects, refusing anything unsafe.
 
@@ -193,6 +258,14 @@ def validate_cuts(
       * overlaps a cut already accepted,
       * is longer than ``max_cut_seconds`` -- unless its reason is
         "instruction", i.e. the user asked for that part to go.
+
+    In ``mode="regions"`` two further things happen: the reason must be a
+    passage-level one, and the range is widened to whole sentences before any
+    other check, then refused if it is still shorter than
+    ``MIN_REGION_WORDS``. Widening is what puts the splice in the pause at a
+    sentence boundary -- 220ms on the real episode, against 0ms between two
+    ordinary words -- which is the entire point of the pass. A region also
+    comes back ``proposed`` and not ``enabled``: suggested, not cut.
 
     Returns (accepted, rejections). Rejections are never silently dropped;
     the caller logs them.
@@ -235,6 +308,25 @@ def validate_cuts(
             rejections.append(Rejection("reversed", f"end_word_id {end_id} comes before start_word_id {start_id}", raw))
             continue
 
+        if mode == "regions":
+            if reason not in REGION_REASONS and reason != "instruction":
+                rejections.append(
+                    Rejection("bad_reason", f"reason {reason!r} is not a passage reason", raw)
+                )
+                continue
+            a, b = whole_sentences(transcript.words, a, b)
+            if b - a + 1 < MIN_REGION_WORDS:
+                rejections.append(
+                    Rejection(
+                        "too_small",
+                        f"{b - a + 1} words is not a passage (minimum {MIN_REGION_WORDS})",
+                        raw,
+                    )
+                )
+                continue
+            start_id = transcript.words[a].id
+            end_id = transcript.words[b].id
+
         span = transcript.span_seconds(start_id, end_id)
         if span > max_cut_seconds and reason != "instruction":
             rejections.append(
@@ -258,7 +350,18 @@ def validate_cuts(
             continue
 
         claimed.append((a, b))
-        accepted.append(Cut.new(start_id, end_id, source, reason, note))
+        # The passage pass suggests and the word pass acts. Dropping whole
+        # passages out of an episode unasked is too big a thing to do on the
+        # model's word alone, so a region arrives marked and costs nothing
+        # until he accepts it. A tidy cut is one button he already pressed,
+        # and one button puts the whole group back, so it applies itself.
+        proposing = mode == "regions" and source == "ai"
+        accepted.append(
+            Cut.new(
+                start_id, end_id, source, reason, note,
+                enabled=not proposing, proposed=proposing,
+            )
+        )
 
     return accepted, rejections
 

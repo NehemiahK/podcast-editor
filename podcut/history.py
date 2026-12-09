@@ -113,7 +113,12 @@ class EditHistory:
         found = next((c for c in self.edl.cuts if c.id == cut_id), None)
         if found is None:
             return False
-        verb = "restore" if not enabled else "re-cut"
+        # An undecided suggestion is being answered for the first time, so
+        # "restore" would be a lie -- nothing was ever taken away.
+        if found.proposed:
+            verb = "cut" if enabled else "keep"
+        else:
+            verb = "re-cut" if enabled else "restore"
         text = ""
         if transcript.has_word(found.start_word_id):
             text = transcript.text_between(found.start_word_id, found.end_word_id)
@@ -122,18 +127,58 @@ class EditHistory:
         def mutate(edl: EDL) -> None:
             for i, c in enumerate(edl.cuts):
                 if c.id == cut_id:
-                    edl.cuts[i] = replace(c, enabled=enabled)
+                    edl.cuts[i] = replace(c, enabled=enabled, proposed=False)
 
         self.do(label, mutate)
         return True
 
-    def replace_ai_cuts(self, cuts: list[Cut], transcript: Transcript) -> None:
-        """Swap in a fresh set of AI suggestions, keeping the user's own cuts."""
-        from .edl import merge_overlapping
+    def set_tidy_enabled(self, enabled: bool) -> int:
+        """Switch the whole filler-and-stutter group on or off in one step.
+
+        One undo entry for the lot, because the group is one decision for him
+        rather than 186. It is the toggle that exists because those cuts are
+        individually right and collectively choppy: 177 of the 186 on the real
+        episode splice between two words with no pause at all.
+        """
+        from .edl import is_tidy
+
+        affected = [c for c in self.edl.cuts if c.source == "ai" and is_tidy(c)]
 
         def mutate(edl: EDL) -> None:
-            mine = [c for c in edl.cuts if c.source == "user"]
-            edl.cuts = merge_overlapping([*mine, *cuts], transcript)
+            edl.cuts = [
+                replace(c, enabled=enabled)
+                if c.source == "ai" and is_tidy(c)
+                else c
+                for c in edl.cuts
+            ]
+
+        self.do(
+            "tidy the filler words" if enabled else "keep the filler words",
+            mutate,
+        )
+        return len(affected)
+
+    def replace_ai_cuts(
+        self, cuts: list[Cut], transcript: Transcript, mode: str | None = None
+    ) -> None:
+        """Swap in a fresh set of AI suggestions, keeping the user's own cuts.
+
+        With `mode` given, only that pass's own suggestions are replaced. The
+        two passes answer different questions -- what to tidy, and what whole
+        passages to drop -- so running one must not throw away the other's
+        work.
+        """
+        from .edl import is_tidy, merge_overlapping
+
+        def mutate(edl: EDL) -> None:
+            keep = [c for c in edl.cuts if c.source == "user"]
+            if mode is not None:
+                other = mode != "tidy"
+                keep += [
+                    c for c in edl.cuts
+                    if c.source == "ai" and is_tidy(c) is other
+                ]
+            edl.cuts = merge_overlapping([*keep, *cuts], transcript)
 
         self.do(f"AI pass ({len(cuts)} cuts)", mutate)
 

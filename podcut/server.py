@@ -294,6 +294,7 @@ def plan(session: Session, settings: Settings) -> dict:
         return {
             "cuts": [c.to_dict() for c in history.edl.cuts],
             "removals": [], "joins": [], "skipped": [],
+            "n_proposed": sum(1 for c in history.edl.cuts if c.proposed),
             "original_seconds": 0.0, "edited_seconds": 0.0,
             "can_undo": history.can_undo, "can_redo": history.can_redo,
             "undo_label": history.undo_label, "redo_label": history.redo_label,
@@ -327,6 +328,9 @@ def plan(session: Session, settings: Settings) -> dict:
         ],
         "original_seconds": tr.duration,
         "edited_seconds": out_len,
+        # Suggestions still waiting for an answer. They remove nothing, so
+        # they are nowhere in the numbers above -- which is the point.
+        "n_proposed": sum(1 for c in history.edl.cuts if c.proposed),
         "cut_seconds": split["cut_seconds"],
         "pause_seconds": split["pause_seconds"],
         "n_pauses": split["n_pauses"],
@@ -906,6 +910,23 @@ def create_app(
         session.save()
         return plan(session, settings())
 
+    @app.post("/api/projects/{name}/cuts/tidy")
+    def set_tidy(name: str, payload: dict | None = None) -> dict:
+        """Switch the whole filler-and-stutter group on or off at once.
+
+        He decides about the group, not about 186 separate words, which is
+        why this is one request and one undo step.
+        """
+        session = store.session(name)
+        if session.transcript is None:
+            raise HTTPException(409, "no transcript yet")
+        enabled = bool((payload or {}).get("enabled", True))
+        n = session.history.set_tidy_enabled(enabled)
+        session.save()
+        out = plan(session, settings())
+        out["n_tidy"] = n
+        return out
+
     @app.post("/api/projects/{name}/undo")
     def undo(name: str) -> dict:
         session = store.session(name)
@@ -1240,6 +1261,11 @@ def create_app(
                 400, "No Anthropic key is saved yet. Add one in Settings."
             )
         instructions = str((payload or {}).get("instructions", "") or "")
+        mode = str((payload or {}).get("mode", "regions") or "regions")
+        from .llm import PASSES
+
+        if mode not in PASSES:
+            raise HTTPException(400, f"unknown pass {mode!r}")
         session.project.save_instructions(instructions)
 
         def work(job: Job) -> None:
@@ -1251,9 +1277,11 @@ def create_app(
 
             result = propose_cuts(
                 session.transcript, instructions, s.llm, progress,
-                speaker_names=session.project.speaker_names(),
+                speaker_names=session.project.speaker_names(), mode=mode,
             )
-            session.history.replace_ai_cuts(result.cuts, session.transcript)
+            session.history.replace_ai_cuts(
+                result.cuts, session.transcript, mode=mode
+            )
             session.save()
             session.project.save_rejections(result.rejections)
             job.result = {
@@ -1263,6 +1291,7 @@ def create_app(
                 "input_tokens": result.input_tokens,
                 "output_tokens": result.output_tokens,
             }
+            job.result["mode"] = mode
             job.message = f"{len(result.cuts)} cuts proposed"
 
         return start_job("suggest", name, work).to_dict()

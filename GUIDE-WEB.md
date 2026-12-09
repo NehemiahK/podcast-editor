@@ -67,11 +67,20 @@ affect where a cut lands.
 ## Getting the AI to suggest cuts
 
 Type what you want in your own words — "cut the false starts and anywhere I
-repeat myself, leave the jokes" — and press **Find cuts for me**.
+repeat myself, leave the jokes" — and press **Suggest cuts for me**.
 
-It comes back with suggestions, each one greyed out in the transcript.
-**Nothing is final.** Read them, keep the ones you like, put back the ones
-you don't.
+It comes back with a few passages highlighted in yellow, and yellow marks on
+the strip at the top showing where they are. **Nothing has been cut.** The
+episode is still the same length.
+
+Click a highlighted passage. It says why it was suggested and how long it
+runs, and offers **Hear it**, **Cut this**, and **Keep it**. Cutting is the
+only one of the three that changes the episode, and **Undo** reverses it.
+
+Separately, **Tidy filler words** takes out the "um"s and the repeated words
+in one go. That one does cut straight away — pressing the button is the
+decision — and pressing it again puts all of them back at once. Listen to it
+before you keep it: a lot of very small cuts can sound choppy.
 
 This is the one part that costs money, about 60¢ for an hour-long episode.
 

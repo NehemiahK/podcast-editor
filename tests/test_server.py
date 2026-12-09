@@ -485,10 +485,11 @@ def test_saving_a_key_makes_the_ai_pass_reachable(client, monkeypatch):
     seen = {}
 
     def stub(transcript, instructions, cfg, progress=None, client=None,
-             speaker_names=None):
+             speaker_names=None, mode="regions"):
         seen["api_key"] = cfg.api_key
         seen["model"] = cfg.model
         seen["names"] = speaker_names
+        seen["mode"] = mode
         return llm_mod.LLMResult(cuts=[], rejections=[], chunks=1)
 
     monkeypatch.setattr(llm_mod, "propose_cuts", stub)
@@ -711,3 +712,85 @@ def test_the_file_picker_offers_exactly_what_import_accepts():
     from podcut.app import AUDIO_PATTERN
 
     assert set(AUDIO_PATTERN.split(";")) == {f"*{s}" for s in AUDIO_SUFFIXES}
+
+
+def test_the_filler_group_is_switched_from_one_request(client, workspace):
+    """He decides about the group, not about 186 separate words."""
+    from podcut.edl import Cut
+    from podcut.project import Project
+
+    project = Project.open(workspace / "ep")
+    edl = project.load_edl()
+    edl.cuts = [
+        Cut.new(2, 2, "ai", "filler", "um"),
+        Cut.new(4, 4, "ai", "retake", "the the"),
+        Cut.new(7, 8, "user", "other", "mine"),
+    ]
+    project.save_edl(edl)
+
+    out = client.post("/api/projects/ep/cuts/tidy", json={"enabled": False}).json()
+    assert out["n_tidy"] == 2
+    by = {c["reason"]: c for c in out["cuts"]}
+    assert by["filler"]["enabled"] is False
+    assert by["retake"]["enabled"] is False
+    assert by["other"]["enabled"] is True, "his own cut is not the AI's to switch"
+
+    back = client.post("/api/projects/ep/cuts/tidy", json={"enabled": True}).json()
+    assert all(c["enabled"] for c in back["cuts"])
+
+
+def test_an_unknown_pass_is_refused(client, workspace, monkeypatch):
+    monkeypatch.setattr("podcut.server.ant_signed_in", lambda: True)
+    r = client.post("/api/projects/ep/suggest", json={"mode": "guesswork"})
+    assert r.status_code == 400
+
+
+def test_a_suggested_passage_changes_nothing_until_it_is_accepted(client, workspace):
+    """The whole point of the pass: it marks, it does not cut."""
+    from podcut.edl import Cut
+    from podcut.project import Project
+
+    project = Project.open(workspace / "ep")
+    edl = project.load_edl()
+    edl.cuts = [Cut.new(3, 6, "ai", "tangent", "a tangent about tickets",
+                        enabled=False, proposed=True)]
+    project.save_edl(edl)
+
+    out = client.get("/api/projects/ep/plan").json()
+    assert out["n_proposed"] == 1
+    assert out["cuts"][0]["proposed"] is True
+    # It carries what he needs to judge it without playing the whole file.
+    assert out["cuts"][0]["text"]
+    a = out["cuts"][0]["start_seconds"]
+    b = out["cuts"][0]["end_seconds"]
+    assert b > a
+    # Nothing is taken out of the passage it is pointing at.
+    assert not [r for r in out["removals"] if r["start"] < b and r["end"] > a]
+
+    cut_id = out["cuts"][0]["id"]
+    after = client.post(f"/api/projects/ep/cuts/{cut_id}/enabled",
+                        json={"enabled": True}).json()
+    assert after["n_proposed"] == 0
+    assert after["edited_seconds"] < out["edited_seconds"], "now it cuts"
+
+    # And one undo puts the question back, unanswered.
+    back = client.post("/api/projects/ep/undo").json()
+    assert back["n_proposed"] == 1
+    assert back["edited_seconds"] == out["edited_seconds"]
+
+
+def test_turning_a_suggestion_down_stops_it_asking(client, workspace):
+    from podcut.edl import Cut
+    from podcut.project import Project
+
+    project = Project.open(workspace / "ep")
+    edl = project.load_edl()
+    edl.cuts = [Cut.new(3, 6, "ai", "tangent", "x", enabled=False, proposed=True)]
+    project.save_edl(edl)
+
+    cut_id = client.get("/api/projects/ep/plan").json()["cuts"][0]["id"]
+    out = client.post(f"/api/projects/ep/cuts/{cut_id}/enabled",
+                      json={"enabled": False}).json()
+    assert out["n_proposed"] == 0
+    assert out["cuts"][0]["enabled"] is False
+    assert out["cuts"][0]["proposed"] is False
