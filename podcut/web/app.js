@@ -124,11 +124,17 @@ function modalProgress(frac, note) {
   el.ovBar.style.width = Math.round(Math.min(1, Math.max(0, frac)) * 100) + "%";
   if (note !== undefined) el.ovNote.textContent = note;
 }
+let onModalClose = null;
 function modalClose() {
   el.overlay.classList.remove("on");
   el.ovRow.innerHTML = "";
   el.ovInput.classList.add("hidden");
   el.ovInput.onkeydown = null;
+  // Whoever is waiting on an answer hears about Escape too, or a question
+  // dismissed with the keyboard would leave them waiting for ever.
+  const waiting = onModalClose;
+  onModalClose = null;
+  if (waiting) waiting();
 }
 
 /** Poll a job until it finishes. `onTick` gets {progress, message}. */
@@ -325,17 +331,55 @@ for (const [ev, fn] of [
 
 // ---------------------------------------------------------------- open
 
+/** How many people are talking. Resolves to a number, or null if he backs out.
+ *
+ * Asked rather than worked out, because working it out is the part that goes
+ * wrong -- and wrong in both directions. On a real two-person interview the
+ * automatic pass found three voices, and the editor had to merge two of them
+ * by hand; on a two-person test clip it found one and ran the whole episode
+ * together. The clustering threshold that is right for one is wrong for the
+ * other, so there is no value to tune here.
+ *
+ * It is also the one question he can always answer. He knows who is in the
+ * room; he does not know what a clustering threshold is. Two is the default
+ * because an interview is two people, which is what this is for.
+ */
+function askVoices() {
+  return new Promise((resolve) => {
+    onModalClose = () => resolve(null);
+    modal("How many people are talking?",
+      "Count everyone whose voice you hear in this episode. If you are not "
+      + "sure, leave it at 2 — you can change it afterwards.",
+      [{ label: "Write out the words", primary: true, onClick: () => {
+           const n = parseInt(el.ovInput.value.trim(), 10);
+           if (!Number.isFinite(n) || n < 1 || n > 10) {
+             say("Give a number between 1 and 10.");
+             return;      // leave the question up; he has not answered it yet
+           }
+           resolve(n);
+           modalClose();
+         } },
+       { label: "Work it out itself", onClick: () => { resolve(0); modalClose(); } }],
+      // A real value, not a placeholder: a greyed "2" looks filled in, and
+      // pressing the obvious blue button then answers "give a number".
+      { ask: true, value: "2", placeholder: "2" });
+  });
+}
+
 async function openProject(name) {
   const info = await api(`/api/projects/${encodeURIComponent(name)}`);
   S.name = name;
   el.title.textContent = name;
 
   if (!info.has_transcript) {
+    const voices = await askVoices();
+    if (voices === null) { await showHome(); return; }
     modal("Writing out the words",
       "This happens once per episode and takes a while — about a third of the episode's length. You can leave it running.");
     modalProgress(0.02);
     try {
-      const job = await post(`/api/projects/${encodeURIComponent(name)}/transcribe`);
+      const job = await post(`/api/projects/${encodeURIComponent(name)}/transcribe`,
+                             { n_speakers: voices });
       await runJob(job, (j) => modalProgress(j.progress, j.message));
     } catch (e) {
       modalClose();

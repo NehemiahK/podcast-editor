@@ -67,6 +67,22 @@ drag it back in Finder.
 
 ---
 
+## How many people are talking
+
+When you bring in a new episode it asks **how many people are talking**,
+with **2** already filled in. Count everyone whose voice you hear. If you
+are not sure, leave it at 2 — you can change it afterwards.
+
+It asks because working this out by itself is the part it is worst at. It
+has read a two-person interview as three people, and a different two-person
+recording as one. You know the answer in a second; it does not.
+
+If the labels come out wrong anyway, click **"2 voices — change"** near the
+top and give it the right number. It only redoes the labels — nothing you
+have cut moves, and there is no second wait for the words.
+
+---
+
 ## Who is talking
 
 Each paragraph is marked with who is speaking — *Speaker 1*, *Speaker 2*.

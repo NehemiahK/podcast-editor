@@ -934,3 +934,73 @@ def test_deleting_an_episode_keeps_the_recording(client, workspace):
 
 def test_deleting_an_episode_that_is_not_there(client):
     assert client.delete("/api/projects/nope").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# how many people are talking
+#
+# Worked out automatically, this was wrong in both directions on real
+# material: three voices in a two-person interview, one voice in a two-person
+# clip. The count now comes in with the request instead.
+
+
+def transcribe_with_spy(monkeypatch):
+    """Capture the diarize config transcription is actually handed."""
+    from podcut import transcribe as tmod
+    from tests.conftest import build_transcript, evenly_spaced
+
+    seen = {}
+
+    def fake(audio_path, whisper, diarize_cfg, progress=None):
+        seen["n_speakers"] = diarize_cfg.n_speakers
+        if progress:
+            progress(1.0, "done")
+        return build_transcript(evenly_spaced(6)), None
+
+    monkeypatch.setattr(tmod, "_WORKER", staticmethod(fake), raising=False)
+    tmod.set_worker(fake)
+    return seen
+
+
+def test_the_speaker_count_reaches_the_diarizer(client, workspace, monkeypatch):
+    from podcut import transcribe as tmod
+
+    seen = transcribe_with_spy(monkeypatch)
+    try:
+        job = client.post("/api/projects/ep/transcribe", json={"n_speakers": 2}).json()
+        assert job["status"] in ("running", "done", "queued")
+        for _ in range(200):
+            j = client.get(f"/api/jobs/{job['id']}").json()
+            if j["status"] in ("done", "error"):
+                break
+            time.sleep(0.02)
+        assert seen["n_speakers"] == 2
+    finally:
+        tmod.set_worker(None)
+
+
+def test_asking_for_no_number_still_means_work_it_out(client, monkeypatch):
+    """0 is the old behaviour, still reachable for anyone who wants it."""
+    from podcut import transcribe as tmod
+
+    seen = transcribe_with_spy(monkeypatch)
+    try:
+        job = client.post("/api/projects/ep/transcribe", json={}).json()
+        for _ in range(200):
+            j = client.get(f"/api/jobs/{job['id']}").json()
+            if j["status"] in ("done", "error"):
+                break
+            time.sleep(0.02)
+        assert seen["n_speakers"] == 0
+    finally:
+        tmod.set_worker(None)
+
+
+def test_a_nonsense_speaker_count_is_refused_before_anything_runs(client):
+    for bad in ({"n_speakers": "two"}, {"n_speakers": 11}, {"n_speakers": -1},
+                {"n_speakers": True}, {"n_speakers": [2]}):
+        res = client.post("/api/projects/ep/transcribe", json=bad)
+        assert res.status_code == 400, bad
+    # And the same answer through the relabel route, which shares the check.
+    assert client.post("/api/projects/ep/relabel",
+                       json={"n_speakers": 11}).status_code == 400
