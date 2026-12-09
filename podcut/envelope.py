@@ -103,6 +103,32 @@ class Envelope:
         t = self.offset_s + (a + chosen) * self.hop_s
         return min(max(t, low_s), high_s)
 
+    def levels_between(self, low_s: float, high_s: float, n: int) -> list[float]:
+        """`n` loudness readings spanning [low_s, high_s], scaled 0..1.
+
+        For drawing. Each reading is the loudest frame in its slice, not the
+        mean: a waveform built from means looks like a flat sausage and hides
+        exactly what the eye is looking for, which is where the speech stops.
+        """
+        n = max(1, min(int(n), 4000))
+        if len(self.rms) == 0 or high_s <= low_s:
+            return [0.0] * n
+        step = (high_s - low_s) / n
+        peak = 0.0
+        out: list[float] = []
+        for i in range(n):
+            a = self._frame(low_s + i * step)
+            b = self._frame(low_s + (i + 1) * step)
+            if b < a:
+                a, b = b, a
+            window = self.rms[a : b + 1]
+            v = float(window.max()) if len(window) else 0.0
+            peak = max(peak, v)
+            out.append(v)
+        # Scaled against this window, not the episode: a quiet passage should
+        # still show its own shape, since the point is to see where the gap is.
+        return [v / peak for v in out] if peak > 0 else out
+
     def level_at(self, t: float) -> float:
         if len(self.rms) == 0:
             return 0.0

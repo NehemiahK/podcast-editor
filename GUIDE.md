@@ -34,6 +34,17 @@ see what you took out.
 **To put something back**, click any crossed-out word, then **↩ Put this
 back**.
 
+**If a cut sounds rough**, click the crossed-out words and choose **⇤⇥ Adjust
+the edges**. A panel opens showing the sound itself for those few seconds,
+with the words above it and a shaded band over what is being removed. Drag
+either edge of the band, or use the small arrows, until the join sounds
+right. The readout underneath tells you whether each edge lands in silence,
+in a breath, or in the middle of someone speaking. **▶ Hear the join** plays
+it. **Back to automatic** puts it back the way the app had it.
+
+You will not need this often — only where one word runs straight into the
+next and there is no clean gap to cut at.
+
 **To undo**, press ⌘Z. To redo, ⌘⇧Z. Every single change is undoable, all the
 way back to the start.
 
@@ -43,6 +54,16 @@ get.
 
 At the top it always shows the length you started with, the length you have
 now, and how much shorter that is.
+
+---
+
+## Renaming or deleting an episode
+
+On the opening screen, each episode has **Rename** and **Delete** beside it.
+
+Deleting never erases the recording. The whole folder is moved into a folder
+called `.deleted` next to your episodes, so if you change your mind you can
+drag it back in Finder.
 
 ---
 

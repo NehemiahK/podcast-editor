@@ -232,6 +232,83 @@ main { flex: 1; overflow-y: auto; padding: 26px 0 50vh; }
 }
 .card .name { font-weight: 590; }
 .card .meta { font-size: 13px; color: var(--ink-soft); }
+/* The row is a row now, not one big button: opening, renaming and deleting
+   are three different things and a button cannot live inside a button. */
+.card { padding: 0; gap: 0; border: 1px solid var(--line); background: var(--panel); }
+.card .open {
+  flex: 1; text-align: left; border: 0; background: transparent;
+  padding: 13px 15px; border-radius: var(--radius) 0 0 var(--radius);
+}
+.card .rowbtn {
+  border: 0; border-left: 1px solid var(--line); background: transparent;
+  color: var(--ink-soft); font-size: 13px; padding: 13px 14px; align-self: stretch;
+  border-radius: 0;
+}
+.card .rowbtn:hover { color: var(--ink); background: var(--bg); }
+.card .remove:hover { color: var(--cut); }
+.card .rowbtn:last-child { border-radius: 0 var(--radius) var(--radius) 0; }
+
+/* ---------- adjusting one cut's edges ---------- */
+
+#trim {
+  position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px;
+  width: min(640px, calc(100vw - 32px)); z-index: 30;
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px 16px 12px;
+}
+#trim.hidden { display: none; }
+.trimtop {
+  display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px;
+}
+#trimwhy { flex: 1; font-weight: 590; }
+#trimwords {
+  position: relative; height: 20px; margin-bottom: 2px; overflow: hidden;
+}
+.tw {
+  position: absolute; top: 0; font-size: 12px; color: var(--ink-soft);
+  white-space: nowrap; overflow: hidden; text-overflow: clip;
+}
+.tw.gone { color: var(--cut); text-decoration: line-through; }
+#trimwave {
+  position: relative; height: 74px; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--bg); overflow: hidden; touch-action: none;
+}
+#trimcanvas { display: block; width: 100%; height: 100%; }
+#trimband {
+  position: absolute; top: 0; bottom: 0; background: var(--cut);
+  opacity: .18; pointer-events: none;
+}
+/* The grips are wider than they look: a 2px line is unmissable to the eye and
+   impossible to catch with a mouse. */
+.grip {
+  position: absolute; top: 0; bottom: 0; width: 20px; margin-left: -10px;
+  padding: 0; border: 0; background: transparent; cursor: ew-resize;
+  border-radius: 0;
+}
+.grip::before {
+  content: ""; position: absolute; left: 9px; top: 0; bottom: 0; width: 2px;
+  background: var(--cut);
+}
+.grip::after {
+  content: ""; position: absolute; left: 4px; top: 50%; margin-top: -11px;
+  width: 12px; height: 22px; border-radius: 3px;
+  background: var(--cut); opacity: .9;
+}
+.grip:hover::after, .grip:focus-visible::after { opacity: 1; }
+.grip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.trimrow {
+  display: flex; align-items: center; gap: 10px; margin-top: 10px;
+}
+.trimrow:last-child { justify-content: flex-start; }
+.trimnudge { font-size: 13px; color: var(--ink-soft); white-space: nowrap; }
+.trimnudge button { padding: 2px 8px; font-size: 12px; border-radius: 6px; }
+#trimread {
+  flex: 1; text-align: center; font-size: 13px; color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 560px) {
+  #trimread { display: none; }
+}
 
 
 /* ---------- banners, overlay ---------- */

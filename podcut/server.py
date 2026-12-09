@@ -19,6 +19,7 @@ import time
 import traceback
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -659,6 +660,49 @@ def create_app(
     def list_projects() -> list[dict]:
         return [project_summary(p) for p in store.project_dirs()]
 
+    @app.post("/api/projects/{name}/rename")
+    def rename_project(name: str, payload: dict) -> dict:
+        """Rename an episode. The folder name is the episode name."""
+        old = store.root / safe_name(name)
+        if not (old / "project.json").exists():
+            raise HTTPException(404, f"no project named {name!r}")
+        wanted = safe_name(str((payload or {}).get("name", "")))
+        new_dir = store.root / wanted
+        # safe_name already refuses "..", but the check that matters is where
+        # the path actually lands, not what it looks like.
+        if new_dir.parent.resolve() != store.root.resolve():
+            raise HTTPException(400, "an episode name cannot contain a folder")
+        if new_dir == old:
+            return project_summary(old)
+        if new_dir.exists():
+            raise HTTPException(409, f"there is already an episode called {wanted!r}")
+
+        store.forget(name)
+        old.rename(new_dir)
+        return project_summary(new_dir)
+
+    @app.delete("/api/projects/{name}")
+    def delete_project(name: str) -> dict:
+        """Put an episode aside. Nothing is erased.
+
+        It moves to a `.deleted` folder beside the episodes rather than being
+        removed, because the one thing this app promises is that it never
+        destroys a recording -- and the original is the only copy of it some
+        of these will have. The folder starts with a dot, so it does not come
+        back in the list.
+        """
+        root = store.root / safe_name(name)
+        if not (root / "project.json").exists():
+            raise HTTPException(404, f"no project named {name!r}")
+
+        bin_dir = store.root / ".deleted"
+        bin_dir.mkdir(exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        moved = bin_dir / f"{root.name}-{stamp}"
+        store.forget(name)
+        root.rename(moved)
+        return {"deleted": root.name, "kept_at": str(moved)}
+
     @app.post("/api/projects/import")
     def import_audio(payload: dict) -> dict:
         """Create a project from a file already on this machine.
@@ -906,6 +950,88 @@ def create_app(
             raise HTTPException(409, "no transcript yet")
         enabled = bool((payload or {}).get("enabled", True))
         if not session.history.set_enabled(cut_id, enabled, session.transcript):
+            raise HTTPException(404, f"no cut with id {cut_id!r}")
+        session.save()
+        return plan(session, settings())
+
+    @app.get("/api/projects/{name}/cuts/{cut_id}/edges")
+    def cut_edges(name: str, cut_id: str, n: int = 700) -> dict:
+        """Everything the trim panel needs to show one cut's edges.
+
+        A word boundary is often not a clean place to cut: the end of one word
+        and the start of the next are spoken as a single sound, and no choice
+        of millisecond sounds right. This hands him the loudness and the words
+        either side so he can put the edge where his ear says, not where the
+        word list says.
+        """
+        session = store.session(name)
+        if session.transcript is None:
+            raise HTTPException(409, "no transcript yet")
+        cut = next((c for c in session.history.edl.cuts if c.id == cut_id), None)
+        if cut is None:
+            raise HTTPException(404, f"no cut with id {cut_id!r}")
+
+        from .cutpoints import edges_for
+
+        tr, cfg = session.transcript, settings().splice
+        auto = edges_for(cut, tr, cfg, session.envelope, by_hand=False)
+        now = edges_for(cut, tr, cfg, session.envelope)
+        if isinstance(auto, str):
+            raise HTTPException(409, auto)
+        if isinstance(now, str):
+            now = auto
+
+        # The window he can drag inside. Wide enough to reach into the
+        # neighbouring word, which is the point, and no wider: a handle that
+        # can travel a long way can silently swallow whole words.
+        reach = 0.6
+        lo = max(0.0, min(auto[0], now[0]) - reach)
+        hi = min(tr.duration, max(auto[1], now[1]) + reach)
+
+        words = [
+            {"text": w.text, "start": w.start, "end": w.end,
+             "cut": tr.position(cut.start_word_id) <= i <= tr.position(cut.end_word_id)}
+            for i, w in enumerate(tr.words)
+            if w.end > lo and w.start < hi
+        ]
+        levels = (
+            session.envelope.levels_between(lo, hi, n)
+            if session.envelope is not None else []
+        )
+        return {
+            "cut_id": cut.id,
+            "window": {"start": lo, "end": hi},
+            "automatic": {"start": auto[0], "end": auto[1]},
+            "now": {"start": now[0], "end": now[1]},
+            "by_hand": cut.start_at is not None or cut.end_at is not None,
+            "min_cut_s": cfg.min_cut_s,
+            "levels": levels,
+            "words": words,
+        }
+
+    @app.post("/api/projects/{name}/cuts/{cut_id}/edges")
+    def set_cut_edges(name: str, cut_id: str, payload: dict | None = None) -> dict:
+        """Place this cut's edges by hand, or hand them back to the maths."""
+        session = store.session(name)
+        if session.transcript is None:
+            raise HTTPException(409, "no transcript yet")
+        body = payload or {}
+
+        def seconds(key: str) -> float | None:
+            if body.get("reset") or body.get(key) is None:
+                return None
+            try:
+                t = float(body[key])
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"{key} must be a number of seconds")
+            if t != t or t < 0 or t > session.transcript.duration:
+                raise HTTPException(400, f"{key} is outside the episode")
+            return t
+
+        start, end = seconds("start"), seconds("end")
+        if start is not None and end is not None and end <= start:
+            raise HTTPException(400, "the cut has to end after it starts")
+        if not session.history.set_cut_edges(cut_id, start, end, session.transcript):
             raise HTTPException(404, f"no cut with id {cut_id!r}")
         session.save()
         return plan(session, settings())
