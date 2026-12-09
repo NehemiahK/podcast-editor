@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "podcut"
-version = "0.4.0"
+version = "0.5.0"
 description = "Edit a podcast by editing its transcript. The AI decides what to cut; deterministic code does the cutting."
 requires-python = ">=3.11"
 

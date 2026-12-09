@@ -35,6 +35,9 @@ import sys
 import sysconfig
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from podcut import __version__
+
 LAUNCHER = """#!/bin/bash
 # Written by scripts/make_mac_app.py. Edit that script, not this file.
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -128,8 +131,10 @@ def main(argv: list[str] | None = None) -> int:
         "CFBundleDisplayName": args.name,
         "CFBundleExecutable": "launch",
         "CFBundleIdentifier": "com.podcut.editor",
-        "CFBundleVersion": "0.1.0",
-        "CFBundleShortVersionString": "0.1.0",
+        # Taken from the package, not hard-coded: a frozen string here spent
+        # four releases telling Finder's Get Info that this was version 0.1.0.
+        "CFBundleVersion": __version__,
+        "CFBundleShortVersionString": __version__,
         "CFBundlePackageType": "APPL",
         "LSMinimumSystemVersion": "12.0",
         "NSHighResolutionCapable": True,
