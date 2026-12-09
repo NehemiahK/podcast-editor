@@ -185,3 +185,115 @@ def test_a_snapshot_is_not_mutated_by_later_edits():
     h.set_enabled(before[0].id, False, tr)
     h.undo()
     assert h.edl.cuts[0].enabled is True
+
+
+# -- the two passes ---------------------------------------------------------
+#
+# The word-level pass is accurate but splices mid-phrase, so it is off by
+# default and switched as a group. The regions pass proposes whole passages.
+# They answer different questions, so neither may discard the other's work.
+
+
+def two_passes(transcript):
+    """An EDL holding one cut from each pass, plus one of the user's own."""
+    from podcut.edl import EDL, Cut
+    from podcut.history import EditHistory
+
+    return EditHistory(EDL(cuts=[
+        Cut.new(1, 1, "ai", "filler", "um"),
+        Cut.new(3, 6, "ai", "tangent", "a tangent about tickets"),
+        Cut.new(8, 9, "user", "other", "mine"),
+    ]))
+
+
+def test_the_filler_group_is_switched_as_one_undo_step():
+    history = two_passes(t10())
+    assert history.set_tidy_enabled(False) == 1
+    by_reason = {c.reason: c for c in history.edl.cuts}
+    assert by_reason["filler"].enabled is False
+    assert by_reason["tangent"].enabled is True, "the passage cut is untouched"
+    assert by_reason["other"].enabled is True, "his own cut is untouched"
+    # One step, so one undo puts the whole group back.
+    history.undo()
+    assert {c.reason: c.enabled for c in history.edl.cuts}["filler"] is True
+
+
+def test_the_filler_group_leaves_his_own_cuts_alone():
+    """His own cuts are never AI suggestions, whatever reason they carry."""
+    history = two_passes(t10())
+    history.set_tidy_enabled(False)
+    mine = next(c for c in history.edl.cuts if c.source == "user")
+    assert mine.enabled is True
+
+
+def test_running_one_pass_keeps_the_other_pass_s_suggestions():
+    from podcut.edl import Cut
+
+    history = two_passes(t10())
+    fresh = [Cut.new(1, 1, "ai", "filler", "uh")]
+    history.replace_ai_cuts(fresh, t10(), mode="tidy")
+    reasons = sorted(c.reason for c in history.edl.cuts)
+    assert "tangent" in reasons, "the regions pass's work survived a tidy run"
+    assert "other" in reasons, "and so did his own cut"
+
+
+def test_replacing_without_a_named_pass_still_clears_every_suggestion():
+    """The old behaviour, kept for a plain re-run of everything."""
+    history = two_passes(t10())
+    history.replace_ai_cuts([], t10())
+    assert [c.source for c in history.edl.cuts] == ["user"]
+
+
+# ---------------------------------------------------------------------------
+# answering a suggestion
+
+
+def test_accepting_a_suggestion_is_one_undoable_decision():
+    tr = t10()
+    sugg = Cut.new(3, 6, "ai", "tangent", "a tangent", enabled=False, proposed=True)
+    h = EditHistory(EDL(cuts=[sugg]))
+
+    assert h.set_enabled(sugg.id, True, tr)
+    assert h.edl.cuts[0].enabled is True
+    assert h.edl.cuts[0].proposed is False
+
+    h.undo()
+    assert h.edl.cuts[0].enabled is False
+    assert h.edl.cuts[0].proposed is True, "undo puts the question back"
+
+
+def test_turning_a_suggestion_down_settles_it_for_good():
+    tr = t10()
+    sugg = Cut.new(3, 6, "ai", "tangent", "a tangent", enabled=False, proposed=True)
+    h = EditHistory(EDL(cuts=[sugg]))
+
+    assert h.set_enabled(sugg.id, False, tr)
+    assert h.edl.cuts[0].enabled is False
+    assert h.edl.cuts[0].proposed is False, "it must not keep asking"
+
+
+def test_the_undo_label_for_a_suggestion_does_not_claim_a_restore():
+    """"restore" would say something was taken away. Nothing was."""
+    tr = t10()
+    sugg = Cut.new(3, 6, "ai", "tangent", enabled=False, proposed=True)
+    h = EditHistory(EDL(cuts=[sugg]))
+    h.set_enabled(sugg.id, False, tr)
+    assert h.undo_label.startswith("keep")
+
+    h2 = EditHistory(EDL(cuts=[
+        Cut.new(3, 6, "ai", "tangent", enabled=False, proposed=True),
+    ]))
+    h2.set_enabled(h2.edl.cuts[0].id, True, tr)
+    assert h2.undo_label.startswith("cut")
+
+
+def test_the_filler_group_does_not_answer_the_passage_suggestions():
+    tr = t10()
+    h = EditHistory(EDL(cuts=[
+        Cut.new(1, 1, "ai", "filler", "um"),
+        Cut.new(3, 6, "ai", "tangent", "x", enabled=False, proposed=True),
+    ]))
+    h.set_tidy_enabled(True)
+    by_reason = {c.reason: c for c in h.edl.cuts}
+    assert by_reason["tangent"].proposed is True
+    assert by_reason["tangent"].enabled is False

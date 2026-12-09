@@ -209,8 +209,18 @@ app re-hashes the original and tells you it is untouched.
 ### The AI pass, and the key
 
 Above the transcript is a box: say what should be cut in your own words, press
-*Find cuts for me*, and the suggestions arrive as ordinary cuts he can hear,
-keep or undo one at a time. Nothing is applied behind his back.
+*Suggest cuts for me*, and a few passages come back highlighted -- with a
+reason, a length, and a mark on the strip so they can be found. **They are
+suggestions, and nothing is cut.** The episode is the same length afterwards
+as before. Clicking one offers *Hear it*, *Cut this* and *Keep it*, and only
+the middle one changes anything.
+
+That is a deliberate asymmetry with the second button. *Tidy filler words*
+applies itself, because pressing it is the decision and one press puts all 186
+of them back together. Dropping whole passages is too big a thing to do on the
+model's word, so the passage pass asks. The state is a real one -- `proposed`
+on the cut, separate from `enabled` -- so a suggestion he has turned down is
+distinguishable from one he has not read yet, and never asks twice.
 
 It needs an Anthropic API key. **He never has to touch a file or a Terminal
 for this.** Click the gear, paste the key, press Save — the app checks it

@@ -25,12 +25,11 @@ AI pass or the reader, which is why nothing here is allowed to fail an import.
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Sequence
 
-from .transcript import Segment, Transcript, Word
+from .transcript import Segment, Transcript, Word, sentence_starts
 
 ProgressFn = Callable[[float, str], None]
 
@@ -220,30 +219,6 @@ def speaker_at(turns: Sequence[Turn], start: float, end: float) -> int | None:
         if overlap > best_overlap:
             best_overlap, best = overlap, turn.speaker
     return best
-
-
-SENTENCE_END = re.compile(r"[.?!…][\"')\]]*$")
-
-
-def sentence_starts(words: Sequence[Word]) -> set[int]:
-    """Indices where a new sentence begins, by the transcript's own punctuation.
-
-    Whisper punctuates conversational speech unevenly -- on the real episode
-    the median sentence is 12 words but the longest runs to 425, because in
-    some stretches it simply stops putting full stops in. So these are a
-    guide, not a grammar. They are still the only boundary a reader
-    recognises, and the only one worth moving a speaker label to.
-
-    This used to use the start of each whisper *segment* instead. There were
-    1085 of those against 349 real sentences, they mostly do not fall at the
-    end of a sentence, and aiming at them is what left most handovers in the
-    middle of a phrase.
-    """
-    return {0} | {
-        i
-        for i in range(1, len(words))
-        if SENTENCE_END.search(words[i - 1].text.strip())
-    }
 
 
 def _runs(items: Sequence[int], who: Callable[[int], str | None]):

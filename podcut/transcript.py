@@ -9,8 +9,10 @@ discipline.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Sequence
 
 
 @dataclass(frozen=True)
@@ -187,3 +189,49 @@ class Transcript:
     @classmethod
     def load(cls, path: str | Path) -> Transcript:
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+# -- sentences -------------------------------------------------------------
+#
+# Where a sentence begins is the one structural boundary this app trusts, and
+# two separate things need it: speaker labels settle a sentence at a time
+# (podcut/diarize.py), and a region cut removes whole sentences so that the
+# splice lands in the pause at the end of one (podcut/edl.py). Measured on the
+# 70-minute episode, a sentence boundary has a median gap of 220ms and 82% of
+# them exceed 50ms, against 0ms and 5% for an ordinary word boundary -- which
+# is the whole reason cutting on them sounds clean and cutting between words
+# does not.
+
+SENTENCE_END = re.compile(r"[.?!\u2026][\"')\]]*$")
+
+
+def sentence_starts(words: Sequence["Word"]) -> set[int]:
+    """Positions where a new sentence begins, by the transcript's punctuation.
+
+    Whisper punctuates conversational speech unevenly -- the median sentence
+    on the real episode is 12 words and the longest runs to 425 -- so this is
+    a guide, not a grammar.
+    """
+    return {0} | {
+        i
+        for i in range(1, len(words))
+        if SENTENCE_END.search(words[i - 1].text.strip())
+    }
+
+
+def whole_sentences(
+    words: Sequence["Word"], first: int, last: int
+) -> tuple[int, int]:
+    """Widen the positions [first, last] out to cover whole sentences.
+
+    A region cut removes complete sentences or nothing. Widening rather than
+    narrowing is deliberate: it can never leave a half sentence behind, which
+    is the one outcome that makes the export ungrammatical. The caller still
+    checks the result against its own length limit.
+    """
+    if not words:
+        return first, last
+    bounds = sorted(sentence_starts(words) | {len(words)})
+    start = max((b for b in bounds if b <= first), default=0)
+    end = min((b for b in bounds if b > last), default=len(words))
+    return start, end - 1

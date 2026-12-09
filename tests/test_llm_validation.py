@@ -429,7 +429,7 @@ def test_duplicate_cuts_from_overlapping_chunks_are_merged_not_doubled():
     duplicate = {"cuts": [{"start_word_id": 32, "end_word_id": 32, "reason": "filler", "note": "um"}]}
     client = FakeClient([tool_use(duplicate), tool_use(duplicate)])
 
-    result = propose_cuts(transcript, "", cfg, client=client)
+    result = propose_cuts(transcript, "", cfg, client=client, mode="tidy")
     assert len(client.requests) == 2
     assert len(result.cuts) == 1
 
@@ -439,7 +439,7 @@ def test_a_schema_error_is_retried_and_then_succeeds():
     good = {"cuts": [{"start_word_id": 3, "end_word_id": 3, "reason": "filler", "note": "um"}]}
     client = FakeClient([tool_use({"nope": True}), tool_use(good)])
 
-    result = propose_cuts(t10(), "", cfg, client=client)
+    result = propose_cuts(t10(), "", cfg, client=client, mode="tidy")
     assert result.retries == 1
     assert len(result.cuts) == 1
     assert result.rejections == []
@@ -453,7 +453,7 @@ def test_retries_are_capped_and_the_failure_is_recorded():
     cfg = LLMConfig(max_retries=2)
     client = FakeClient([tool_use({"nope": True})] * 5)
 
-    result = propose_cuts(t10(), "", cfg, client=client)
+    result = propose_cuts(t10(), "", cfg, client=client, mode="tidy")
     assert len(client.requests) == 3            # the first try plus two retries
     assert result.cuts == []
     assert [r.code for r in result.rejections] == ["llm_schema"]
@@ -461,13 +461,13 @@ def test_retries_are_capped_and_the_failure_is_recorded():
 
 def test_token_usage_is_reported():
     client = FakeClient([tool_use({"cuts": []})])
-    result = propose_cuts(t10(), "", LLMConfig(), client=client)
+    result = propose_cuts(t10(), "", LLMConfig(), client=client, mode="tidy")
     assert result.input_tokens == 10 and result.output_tokens == 5
 
 
 def test_the_shape_is_pinned_with_structured_outputs():
     client = FakeClient([tool_use({"cuts": []})])
-    propose_cuts(t10(), "", LLMConfig(), client=client)
+    propose_cuts(t10(), "", LLMConfig(), client=client, mode="tidy")
     request = client.requests[0]
     fmt = request["output_config"]["format"]
     assert fmt["type"] == "json_schema"
@@ -475,6 +475,18 @@ def test_the_shape_is_pinned_with_structured_outputs():
     assert "start_word_id" in (
         fmt["schema"]["properties"]["cuts"]["items"]["properties"]
     )
+
+
+def test_the_regions_pass_is_the_default_and_asks_for_passages():
+    """The default pass is the one whose cuts land in a pause."""
+    from podcut.llm import REGIONS_PROMPT
+
+    client = FakeClient([tool_use({"regions": []}, name="report_regions")])
+    propose_cuts(t10(), "", LLMConfig(), client=client)
+    request = client.requests[0]
+    fmt = request["output_config"]["format"]
+    assert fmt["schema"]["required"] == ["regions"]
+    assert request["system"] is REGIONS_PROMPT
 
 
 def test_forced_tool_choice_is_never_sent():
@@ -485,7 +497,7 @@ def test_forced_tool_choice_is_never_sent():
     would break every AI pass, so it is worth a test of its own.
     """
     client = FakeClient([tool_use({"cuts": []})])
-    propose_cuts(t10(), "", LLMConfig(), client=client)
+    propose_cuts(t10(), "", LLMConfig(), client=client, mode="tidy")
     request = client.requests[0]
     assert "tool_choice" not in request
     assert "tools" not in request

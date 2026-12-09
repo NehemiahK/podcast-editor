@@ -10,6 +10,10 @@
   --accent: #1f6feb;
   --cut: #c2410c;
   --cut-bg: #fdebe2;
+  /* Suggestions are deliberately not the cut colour. Orange means gone; this
+     means "have a look". */
+  --sugg: #a16207;
+  --sugg-bg: #fdf3d7;
   --ok: #15803d;
   --radius: 10px;
   --shadow: 0 1px 2px rgba(0,0,0,.05), 0 8px 24px rgba(0,0,0,.07);
@@ -19,6 +23,7 @@
   :root {
     --bg: #1b1a18; --panel: #232220; --ink: #f2efe9; --ink-soft: #a29d94;
     --line: #38352f; --accent: #6ea8ff; --cut: #fb923c; --cut-bg: #3a2418;
+    --sugg: #fcd34d; --sugg-bg: #3a3214;
     --ok: #4ade80;
     --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.45);
   }
@@ -96,14 +101,67 @@ header .spacer { flex: 1; -webkit-app-region: drag; align-self: stretch; }
 }
 #strip .gone { position: absolute; top: 0; bottom: 0; background: var(--cut); opacity: .55; }
 #strip .head { position: absolute; top: -1px; bottom: -1px; width: 2px; background: var(--ink); }
+/* A suggestion sits under the strip's own line rather than filling it: it is
+   not a hole in the episode, it is a place to look. */
+#strip .sugg {
+  position: absolute; bottom: 0; height: 7px;
+  background: var(--sugg); border-radius: 2px;
+}
 
 /* ---------- transcript ---------- */
 
 main { flex: 1; overflow-y: auto; padding: 26px 0 50vh; }
+/* The transcript, with the outline beside it. The outline is the first thing
+   to go when the window is narrow: the words matter more than navigating. */
+#layout {
+  display: flex; align-items: flex-start; gap: 28px;
+  max-width: 68rem; margin: 0 auto; padding: 0 24px;
+}
+
 #doc {
-  max-width: 44rem; margin: 0 auto; padding: 0 24px;
+  flex: 1 1 auto; min-width: 0; max-width: 44rem;
   font-size: 19px; line-height: 1.85;
 }
+
+#outline {
+  flex: 0 0 16.5rem; position: sticky; top: 12px;
+  max-height: calc(100vh - 150px); overflow-y: auto;
+  border-right: 1px solid var(--line); padding-right: 10px;
+  font-size: 13px; line-height: 1.45;
+}
+#outline.hidden { display: none; }
+
+.orow {
+  display: flex; gap: 8px; align-items: flex-start;
+  width: 100%; margin: 0 0 1px; padding: 5px 6px;
+  background: transparent; border: 0; border-radius: 7px;
+  text-align: left; font: inherit; color: var(--ink-soft); cursor: pointer;
+}
+.orow:hover { background: var(--panel); color: var(--ink); border-color: transparent; }
+.orow.on { background: var(--panel); color: var(--ink); box-shadow: var(--shadow); }
+.owhen { flex: 0 0 3.2rem; font-variant-numeric: tabular-nums; }
+/* Two lines, not one: a six-word label is the point of the outline, and one
+   ellipsised line only ever showed "Okay, here we go…". */
+.otext {
+  flex: 1 1 auto; overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+.olen { flex: 0 0 auto; opacity: .7; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 920px) {
+  #outline { display: none; }
+}
+
+/* Where a paragraph sits and how long it runs. Quiet until you want it:
+   this is the information you need to judge a cut, not to read the words. */
+.at {
+  display: inline-block; margin-right: .55em; padding: 0 5px;
+  font-size: 12px; font-variant-numeric: tabular-nums;
+  color: var(--ink-soft); background: transparent;
+  border: 0; border-radius: 6px; vertical-align: 3px;
+  white-space: nowrap; opacity: .45; cursor: pointer;
+}
+.at:hover { opacity: 1; background: var(--panel); border-color: transparent; }
 #doc p { margin: 0 0 1.1em; }
 
 /* Who is talking. Small, quiet, and clickable to give it a real name. */
@@ -125,6 +183,21 @@ main { flex: 1; overflow-y: auto; padding: 26px 0 50vh; }
   color: var(--ink-soft);
   background: var(--cut-bg);
 }
+/* A suggested passage: marked, underlined, and still every word of it there.
+   No strikethrough -- nothing has been taken out yet. */
+.w.prop, .sp.prop { background: var(--sugg-bg); box-shadow: inset 0 -2px 0 var(--sugg); }
+.w.prop { cursor: pointer; }
+.w.prop.pl { border-top-left-radius: 4px; border-bottom-left-radius: 4px; }
+.w.prop.pr { border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
+/* The spaces carry the mark too, so a passage is one block. Squared off, or
+   each word would be a separate lozenge. */
+.w.cut, .w.prop { border-radius: 0; }
+.w.cut.pl, .w.prop.pl { border-top-left-radius: 4px; border-bottom-left-radius: 4px; }
+.w.cut.pr, .w.prop.pr { border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
+.sp.cut { background: var(--cut-bg); text-decoration: line-through;
+          text-decoration-color: var(--cut); text-decoration-thickness: 2px; }
+/* An accepted cut inside a suggested passage reads as cut, not as a question. */
+.w.cut.prop, .sp.cut.prop { box-shadow: none; background: var(--cut-bg); }
 .w.now { background: #ffe9a8; color: #1c1b19; }
 .w.cut.now { background: #e7b78f; }
 ::selection { background: rgba(31,111,235,.3); }

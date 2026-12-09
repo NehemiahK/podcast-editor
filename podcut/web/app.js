@@ -7,12 +7,13 @@
 const $ = (id) => document.getElementById(id);
 const el = {
   home: $("home"), bar: $("bar"), stage: $("stage"), transport: $("transport"),
-  doc: $("doc"), title: $("title"), lengths: $("lengths"), recent: $("recent"),
+  doc: $("doc"), outline: $("outline"), title: $("title"), lengths: $("lengths"), recent: $("recent"),
   recentHead: $("recent-head"), drop: $("drop"), pick: $("pick"), back: $("back"),
   undo: $("undo"), redo: $("redo"), restore: $("restore"), save: $("save"),
   play: $("play"), clock: $("clock"), strip: $("strip"), head: $("head"),
   pop: $("pop"), banner: $("banner"), audio: $("audio"), detail: $("detail"),
   ask: $("ask"), instructions: $("instructions"), find: $("find"), askhint: $("askhint"),
+  tidy: $("tidy"),
   detailLengths: $("detail-lengths"), detailParts: $("detail-parts"),
   voices: $("voices"),
   settings: $("settings"), gear: $("gear"), gearHome: $("gear-home"),
@@ -33,8 +34,10 @@ const S = {
   transcript: null,
   plan: null,
   spans: [],           // word spans, in transcript order
+  gaps: [],            // the space after each word, as a span of its own
   posOf: new Map(),    // word id -> position
   removals: [],        // [{start, end}] seconds, from the server
+  proposals: [],       // suggested passages, still waiting for an answer
   hearing: null,       // a removal we are deliberately playing through
   nowSpan: null,
 };
@@ -72,6 +75,9 @@ function fmt(s) {
 }
 
 function plural(n, one, many) { return n === 1 ? `1 ${one}` : `${n} ${many}`; }
+
+/** Reasons that came from the filler-and-stutter pass. Mirrors edl.TIDY_REASONS. */
+const TIDY_REASONS = new Set(["filler", "retake", "other"]);
 
 function say(text, good = false) {
   el.banner.textContent = text;
@@ -376,9 +382,68 @@ async function relabel(forced) {
 
 // ---------------------------------------------------------------- render
 
+/** A scannable list down the side, so a 70-minute episode can be navigated.
+ *
+ * Built from the episode's own shape -- a change of voice, or a pause -- and
+ * not from anything the model says, so it costs nothing and is always there.
+ * Paragraphs are merged until an entry is worth its own line; 1094 of them is
+ * not an outline.
+ */
+const OUTLINE_MIN_S = 75;
+
+function renderOutline(paras) {
+  if (!el.outline) return;
+  el.outline.innerHTML = "";
+  if (paras.length < 4) { el.outline.classList.add("hidden"); return; }
+
+  const entries = [];
+  for (const para of paras) {
+    const last = entries[entries.length - 1];
+    // Merge on length alone. Breaking on a change of voice was the first
+    // try and it is wrong: 191 handovers over 70 minutes gives 200 entries,
+    // which is a list of turns, not an outline. What this has to answer is
+    // "roughly where am I", so entries are a minute or so of episode each.
+    if (last && last.to - last.at < OUTLINE_MIN_S) {
+      last.to = para.to;
+      if (last.label.length < 56 && para.text.length) {
+        last.label += " " + para.text.slice(0, 6).join(" ");
+      }
+      continue;
+    }
+    entries.push({
+      at: para.at, to: para.to, who: para.who,
+      label: para.text.slice(0, 10).join(" "),
+    });
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const entry of entries) {
+    const row = document.createElement("button");
+    row.className = "orow";
+    row.type = "button";
+    row.dataset.at = String(entry.at);
+    const when = document.createElement("span");
+    when.className = "owhen";
+    when.textContent = fmt(entry.at);
+    const text = document.createElement("span");
+    text.className = "otext";
+    text.textContent = entry.label;
+    const len = document.createElement("span");
+    len.className = "olen";
+    len.textContent = Math.round((entry.to - entry.at) / 60) >= 1
+      ? Math.round((entry.to - entry.at) / 60) + "m"
+      : Math.round(entry.to - entry.at) + "s";
+    row.append(when, text, len);
+    frag.appendChild(row);
+  }
+  el.outline.appendChild(frag);
+  el.outline.classList.remove("hidden");
+}
+
 function renderTranscript() {
   el.doc.innerHTML = "";
   S.spans = [];
+  S.gaps = [];
   S.posOf = new Map();
   const words = S.transcript.words;
   words.forEach((w, i) => S.posOf.set(w.id, i));
@@ -394,6 +459,15 @@ function renderTranscript() {
 
   let p = null, count = 0, prevEnd = null, prevWho = null;
   const frag = document.createDocumentFragment();
+  // Each paragraph carries where it is and how long it runs. Without that the
+  // page is words and nothing else, and there is no way to judge "is this
+  // worth cutting?" without playing it.
+  const paras = [];
+  const stamp = () => {
+    const last = paras[paras.length - 1];
+    if (!last) return;
+    last.mark.textContent = `${fmt(last.at)} \u00b7 ${Math.round(last.to - last.at)}s`;
+  };
   for (const seg of segs) {
     const gap = prevEnd === null ? 0 : seg.start - prevEnd;
     const who = seg.speaker || null;
@@ -401,7 +475,15 @@ function renderTranscript() {
     // what makes a transcript readable as a conversation.
     const changed = who !== prevWho;
     if (!p || changed || gap > 1.2 || count > 110) {
+      stamp();
       p = document.createElement("p");
+      const mark = document.createElement("button");
+      mark.className = "at";
+      mark.type = "button";
+      mark.dataset.at = String(seg.start);
+      mark.title = "Play from here";
+      p.appendChild(mark);
+      paras.push({ mark, at: seg.start, to: seg.end, who, text: [] });
       if (who && changed) {
         const tag = document.createElement("button");
         tag.className = "who";
@@ -423,13 +505,27 @@ function renderTranscript() {
       span.dataset.w = String(id);
       span.textContent = words[pos].text;
       p.appendChild(span);
-      p.appendChild(document.createTextNode(" "));
+      // The space is a span of its own. Without it a marked passage is a row
+      // of coloured words with white slots between them -- stripes, not a
+      // block -- and the strikethrough on a cut breaks at every space too.
+      const gap = document.createElement("span");
+      gap.className = "sp";
+      gap.textContent = " ";
+      p.appendChild(gap);
       S.spans[pos] = span;
+      S.gaps[pos] = gap;
+      if (paras.length) {
+        const here = paras[paras.length - 1];
+        here.to = words[pos].end;
+        if (here.text.length < 14) here.text.push(words[pos].text);
+      }
       count++;
     }
     prevEnd = seg.end;
   }
+  stamp();
   el.doc.appendChild(frag);
+  renderOutline(paras);
 
   // Any word a segment forgot still has to be clickable and cuttable.
   words.forEach((w, i) => {
@@ -439,8 +535,12 @@ function renderTranscript() {
     span.dataset.w = String(w.id);
     span.textContent = w.text;
     el.doc.lastElementChild.appendChild(span);
-    el.doc.lastElementChild.appendChild(document.createTextNode(" "));
+    const gap = document.createElement("span");
+    gap.className = "sp";
+    gap.textContent = " ";
+    el.doc.lastElementChild.appendChild(gap);
     S.spans[i] = span;
+    S.gaps[i] = gap;
   });
 }
 
@@ -448,16 +548,33 @@ function applyPlan(plan) {
   S.plan = plan;
   S.removals = plan.removals || [];
 
-  for (const span of S.spans) if (span) span.classList.remove("cut");
-  let nWords = 0;
-  for (const c of plan.cuts) {
-    if (!c.enabled) continue;
-    const a = S.posOf.get(c.start_word_id), b = S.posOf.get(c.end_word_id);
-    if (a === undefined || b === undefined) continue;
-    for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
-      if (S.spans[i]) { S.spans[i].classList.add("cut"); nWords++; }
-    }
+  for (const span of S.spans) {
+    if (span) span.classList.remove("cut", "prop", "pl", "pr");
   }
+  for (const gap of S.gaps) if (gap) gap.classList.remove("cut", "prop");
+
+  // Mark a word range, gaps included, and round only its two outer ends so a
+  // passage reads as one block with a beginning and an end.
+  const mark = (c, cls) => {
+    const a = S.posOf.get(c.start_word_id), b = S.posOf.get(c.end_word_id);
+    if (a === undefined || b === undefined) return 0;
+    const lo = Math.min(a, b), hi = Math.max(a, b);
+    let n = 0;
+    for (let i = lo; i <= hi; i++) {
+      if (S.spans[i]) { S.spans[i].classList.add(cls); n++; }
+      if (i < hi && S.gaps[i]) S.gaps[i].classList.add(cls);
+    }
+    if (S.spans[lo]) S.spans[lo].classList.add("pl");
+    if (S.spans[hi]) S.spans[hi].classList.add("pr");
+    return n;
+  };
+
+  let nWords = 0;
+  S.proposals = [];
+  // Suggestions first, so an accepted cut that overlaps one still shows as
+  // cut rather than as a question.
+  for (const c of plan.cuts) if (c.proposed) { mark(c, "prop"); S.proposals.push(c); }
+  for (const c of plan.cuts) if (c.enabled) nWords += mark(c, "cut");
 
   const saved = plan.original_seconds - plan.edited_seconds;
   el.lengths.innerHTML =
@@ -469,6 +586,15 @@ function applyPlan(plan) {
   // runs whether or not anything is cut, so without this a freshly opened
   // episode looks shorter for no visible reason.
   const parts = [];
+  // What is waiting goes first: it is the only line that asks him for
+  // something, and it says how much time the answer is worth.
+  if (S.proposals.length) {
+    const worth = S.proposals.reduce(
+      (t, c) => t + Math.max(0, (c.end_seconds || 0) - (c.start_seconds || 0)), 0);
+    parts.push(
+      plural(S.proposals.length, "suggestion", "suggestions") + " to look at"
+      + (worth > 1 ? ` (${fmt(worth)})` : ""));
+  }
   if (nWords) parts.push(plural(nWords, "word cut", "words cut"));
   if (plan.n_pauses) {
     parts.push(plural(plan.n_pauses, "long pause", "long pauses") + " tightened automatically");
@@ -505,8 +631,19 @@ function showDetail(hasParts) {
 window.addEventListener("resize", () => showDetail(detailWanted));
 
 function drawStrip() {
-  for (const n of [...el.strip.querySelectorAll(".gone")]) n.remove();
+  for (const n of [...el.strip.querySelectorAll(".gone, .sugg")]) n.remove();
   const total = S.plan.original_seconds || S.transcript.duration || 1;
+  // Four suggestions in a seventy-minute transcript are impossible to find by
+  // scrolling. On the strip they are four marks, and the strip already seeks.
+  for (const c of S.proposals) {
+    if (c.start_seconds === undefined) continue;
+    const d = document.createElement("div");
+    d.className = "sugg";
+    d.style.left = (c.start_seconds / total) * 100 + "%";
+    d.style.width = `max(2px, ${((c.end_seconds - c.start_seconds) / total) * 100}%)`;
+    d.title = "A suggested cut — click to hear it";
+    el.strip.insertBefore(d, el.head);
+  }
   for (const r of S.removals) {
     const d = document.createElement("div");
     d.className = "gone";
@@ -539,6 +676,19 @@ function cutAt(wordId) {
   return null;
 }
 
+// The suggested passage covering this word, if any. Separate from cutAt:
+// a suggestion is not a cut, and the two offer different choices.
+function proposalAt(wordId) {
+  const pos = S.posOf.get(wordId);
+  for (const c of S.plan.cuts) {
+    if (!c.proposed) continue;
+    const a = S.posOf.get(c.start_word_id), b = S.posOf.get(c.end_word_id);
+    if (a === undefined || b === undefined) continue;
+    if (pos >= Math.min(a, b) && pos <= Math.max(a, b)) return c;
+  }
+  return null;
+}
+
 el.undo.onclick = () => refreshPlan(post(`${P()}/undo`));
 el.redo.onclick = () => refreshPlan(post(`${P()}/redo`));
 el.restore.onclick = () => {
@@ -560,6 +710,16 @@ el.restore.onclick = () => {
 };
 
 // ---------------------------------------------------------------- popover
+
+const WHY = {
+  filler: "a filler word",
+  retake: "a repeated start",
+  instruction: "what you asked for",
+  tangent: "goes off the subject",
+  digression: "wanders away and comes back",
+  repetition: "says again what was already said",
+  dead_end: "starts something and drops it",
+};
 
 function hidePop() { el.pop.classList.remove("on"); }
 
@@ -636,6 +796,8 @@ document.addEventListener("selectionchange", () => {
 });
 
 el.doc.addEventListener("click", (e) => {
+  const mark = e.target.closest(".at");
+  if (mark) { playFrom(Number(mark.dataset.at)); hidePop(); return; }
   const span = e.target.closest(".w");
   if (!span) return;
   const sel = window.getSelection();
@@ -644,14 +806,43 @@ el.doc.addEventListener("click", (e) => {
   const word = S.transcript.words[S.posOf.get(id)];
   const cut = cutAt(id);
 
-  if (!cut) { playFrom(word.start); hidePop(); return; }
+  // A suggestion asks a question, so it gets the question's buttons. Nothing
+  // has been removed here: "Cut this" is the first thing that would remove it.
+  if (!cut) {
+    const sugg = proposalAt(id);
+    if (sugg) {
+      el.pop.dataset.mode = "sugg";
+      const sa = S.posOf.get(sugg.start_word_id), sb = S.posOf.get(sugg.end_word_id);
+      const from = S.transcript.words[Math.min(sa, sb)].start;
+      const to = S.transcript.words[Math.max(sa, sb)].end;
+      const words = Math.abs(sb - sa) + 1;
+      showPop(span.getBoundingClientRect(), [
+        { text: `${sugg.note || WHY[sugg.reason] || "suggested"} — `
+                + `${words} words, ${fmt(to - from)}` },
+        // through: it is still in the audio, and the pause trimming inside it
+        // should not make the playhead jump while he is judging it.
+        { label: "▶ Hear it", onClick: () => playFrom(from, { until: to, through: true }) },
+        { label: "✂ Cut this", onClick: async () => {
+            hidePop();
+            await refreshPlan(post(`${P()}/cuts/${sugg.id}/enabled`, { enabled: true }));
+          } },
+        { label: "Keep it", onClick: async () => {
+            hidePop();
+            await refreshPlan(post(`${P()}/cuts/${sugg.id}/enabled`, { enabled: false }));
+          } },
+      ]);
+      return;
+    }
+    playFrom(word.start);
+    hidePop();
+    return;
+  }
 
   el.pop.dataset.mode = "cut";
   const a = S.posOf.get(cut.start_word_id), b = S.posOf.get(cut.end_word_id);
   const from = S.transcript.words[Math.min(a, b)].start;
   const to = S.transcript.words[Math.max(a, b)].end;
-  const why = cut.note || { filler: "a filler word", retake: "a repeated start",
-                            instruction: "what you asked for" }[cut.reason];
+  const why = cut.note || WHY[cut.reason];
   showPop(span.getBoundingClientRect(), [
     ...(cut.source === "ai" && why ? [{ text: why }] : []),
     { label: "▶ Hear what was cut", onClick: () => playFrom(from, { until: to, through: true }) },
@@ -693,6 +884,16 @@ el.doc.addEventListener("click", async (e) => {
 
 document.addEventListener("mousedown", (e) => {
   if (!el.pop.contains(e.target) && !e.target.closest(".w")) hidePop();
+});
+
+// The outline jumps and plays. It never edits: a list you can accidentally
+// cut from is not a list you can scan safely.
+el.outline.addEventListener("click", (e) => {
+  const row = e.target.closest(".orow");
+  if (!row) return;
+  for (const other of el.outline.querySelectorAll(".orow.on")) other.classList.remove("on");
+  row.classList.add("on");
+  playFrom(Number(row.dataset.at));
 });
 
 // ---------------------------------------------------------------- playback
@@ -849,15 +1050,53 @@ el.find.onclick = async () => {
     await refreshPlan(api(`${P()}/plan`));
     const n = done.result.n_cuts, bad = done.result.n_rejected;
     say(
-      `${plural(n, "cut suggested", "cuts suggested")}. Nothing is final — click any ` +
-      "crossed-out words to hear them or put them back." +
-      (bad ? ` (${plural(bad, "suggestion", "suggestions")} did not match the transcript ` +
-             `and ${bad === 1 ? "was" : "were"} dropped.)` : ""),
+      (n
+        ? `${plural(n, "passage", "passages")} suggested, and nothing has been cut. `
+          + "The highlighted parts are only marked — click one to hear it, then "
+          + "cut it or keep it. They are on the strip too."
+        : "Nothing stood out as worth cutting.")
+      + (bad ? ` (${plural(bad, "suggestion", "suggestions")} did not match the transcript ` +
+               `and ${bad === 1 ? "was" : "were"} dropped.)` : ""),
       true,
     );
   } catch (e) {
     modalClose();
     say("The AI pass failed: " + e.message);
+  }
+};
+
+// The filler pass is a second, optional pass, and a single decision rather
+// than 186 of them. It is accurate -- the words it removes really are "uh"s
+// and real stutters -- but 177 of its 186 cuts on the real episode splice
+// between two words with no pause at all, and that is what made the export
+// sound choppy. So it is offered, listened to, and switched off as a group.
+el.tidy.onclick = async () => {
+  const already = (S.plan && S.plan.cuts || []).filter(
+    (c) => c.source === "ai" && TIDY_REASONS.has(c.reason),
+  );
+  if (already.length) {
+    const on = already.some((c) => c.enabled);
+    await refreshPlan(post(`${P()}/cuts/tidy`, { enabled: !on }));
+    say(on
+      ? `Put back ${plural(already.length, "filler word", "filler words")}. `
+        + "Listen again — this is the pass that can sound choppy."
+      : `Tidied ${plural(already.length, "filler word", "filler words")}.`,
+      true);
+    return;
+  }
+  modal("Listening for filler", "finding the \u201cum\u201ds and the repeated words");
+  modalProgress(0.03);
+  try {
+    const job = await post(`${P()}/suggest`,
+      { instructions: el.instructions.value.trim(), mode: "tidy" });
+    const done = await runJob(job, (j) => modalProgress(j.progress, j.message));
+    modalClose();
+    await refreshPlan(api(`${P()}/plan`));
+    say(`${plural(done.result.n_cuts, "filler word", "filler words")} tidied. `
+        + "Hear it before you keep it — lots of small cuts can sound choppy.", true);
+  } catch (e) {
+    modalClose();
+    say("The filler pass failed: " + e.message);
   }
 };
 
@@ -921,7 +1160,7 @@ function paintAsk() {
   const ready = !!(CONFIG && CONFIG.has_key);
   el.ask.classList.remove("hidden");
   el.instructions.disabled = !ready;
-  el.find.textContent = ready ? "Find cuts for me" : "Set up the AI\u2026";
+  el.find.textContent = ready ? "Suggest cuts for me" : "Set up the AI\u2026";
   const chosen = (CONFIG.models || []).find((m) => m.id === CONFIG.model);
   el.askhint.textContent = ready
     ? ""

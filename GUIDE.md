@@ -68,9 +68,20 @@ In the box near the top, write what you want cut, in your own words:
 > Cut the false starts and anywhere I repeat myself. Leave the jokes.
 > Trim Dave's tangent about parking.
 
-Then click **Find cuts for me**. It reads the whole transcript and crosses things
-out for you. Nothing is final: every suggestion is a normal cut, so you can
-hear it, keep it, or put it back one at a time.
+Then click **Suggest cuts for me**. It reads the whole transcript and marks a
+few passages it thinks could go — a tangent, something said twice, a thought
+that was started and dropped. It does **not** cut them. The episode is exactly
+as long afterwards as it was before.
+
+Each suggestion is highlighted in yellow and shows up as a yellow mark on the
+strip at the top, so you can find them without scrolling. Click one and it
+tells you why it was suggested and how long it runs, and offers three things:
+
+* **Hear it** — play just that passage.
+* **Cut this** — now it goes. The length at the top drops.
+* **Keep it** — the highlight disappears and it never asks again.
+
+If you change your mind, **Undo** at the top puts the question back.
 
 It costs about 60 cents for an hour-long episode, and it only runs when you
 press the button. It never runs on its own.
