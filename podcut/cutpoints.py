@@ -28,7 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
-from .edl import Cut
+from .edl import Cut, hand_trimmed
 from .transcript import Transcript
 
 
@@ -188,6 +188,67 @@ def snap_to_quiet(
     return envelope.quietest_between(search_low, search_high)
 
 
+def edges_for(
+    cut: Cut,
+    transcript: Transcript,
+    cfg: SpliceConfig,
+    envelope: "Envelope | None" = None,
+    *,
+    by_hand: bool = True,
+) -> tuple[float, float] | str:
+    """Where one cut starts and ends in the audio, or why it cannot be made.
+
+    `by_hand=False` ignores any edge he has placed and answers where the
+    automatic maths would put it. That is what the trim panel shows him as
+    "automatic", and what "back to automatic" restores.
+    """
+    low, high = cut_bounds(cut, transcript)
+    padded = pad_interval(low, high, cfg)
+    if padded is None:
+        return f"gap of {(high - low) * 1000:.0f}ms is too small to cut"
+
+    # Each boundary may only move outwards, into the pause on its own side.
+    # Letting the start search the whole cut looks reasonable and is not: a
+    # short word fits entirely inside the +/-250ms window, so the quietest
+    # moment near the start of the cut is the silence AFTER the word, and
+    # the start snaps past the very thing being removed. On a real episode
+    # that left "what?" untouched (word 20.16-20.48, removal 20.47-20.63)
+    # while the review screen showed it struck through.
+    speech_start, speech_end = cut_speech(cut, transcript)
+    start_ceiling = max(low, min(padded.start, speech_start))
+    end_floor = min(high, max(padded.end, speech_end))
+    start = snap_to_quiet(padded.start, low, start_ceiling, envelope, cfg.snap_window_s)
+    end = snap_to_quiet(padded.end, max(start, end_floor), high, envelope, cfg.snap_window_s)
+
+    # An edge he placed by hand wins outright. No padding, no snapping: both
+    # exist to guess where he would have put it, and he has now said. Clamped
+    # only to the episode, deliberately -- the whole reason to drag an edge is
+    # that the clean join lies inside the neighbouring word, so the usual
+    # "never cross into a kept word" bound is the thing being overridden. How
+    # far it may travel is bounded by the panel he drags it in.
+    manual = by_hand and hand_trimmed(cut)
+    if manual:
+        if cut.start_at is not None:
+            start = min(max(cut.start_at, 0.0), transcript.duration)
+        if cut.end_at is not None:
+            end = min(max(cut.end_at, 0.0), transcript.duration)
+        if end < start:
+            start, end = end, start
+
+    if end - start < cfg.min_cut_s and not manual:
+        # Snapping moved the two points towards each other until almost
+        # nothing was left. Prefer a cut at a slightly louder point over no
+        # cut at all: a skipped cut means the exported audio disagrees with
+        # what the EDL -- and the review screen -- says is being removed.
+        # Without this, a WIDER snap window would skip MORE cuts, which is
+        # backwards.
+        start, end = padded.start, padded.end
+
+    if end - start < cfg.min_cut_s:
+        return f"only {(end - start) * 1000:.0f}ms available between the kept words"
+    return start, end
+
+
 def cuts_to_intervals(
     cuts: Iterable[Cut],
     transcript: Transcript,
@@ -211,41 +272,11 @@ def cuts_to_intervals(
     skipped: list[tuple[Cut, str]] = []
 
     for cut in merged:
-        low, high = cut_bounds(cut, transcript)
-        padded = pad_interval(low, high, cfg)
-        if padded is None:
-            skipped.append((cut, f"gap of {(high - low) * 1000:.0f}ms is too small to cut"))
+        made = edges_for(cut, transcript, cfg, envelope)
+        if isinstance(made, str):
+            skipped.append((cut, made))
             continue
-
-        # Each boundary may only move outwards, into the pause on its own side.
-        # Letting the start search the whole cut looks reasonable and is not: a
-        # short word fits entirely inside the +/-250ms window, so the quietest
-        # moment near the start of the cut is the silence AFTER the word, and
-        # the start snaps past the very thing being removed. On a real episode
-        # that left "what?" untouched (word 20.16-20.48, removal 20.47-20.63)
-        # while the review screen showed it struck through.
-        speech_start, speech_end = cut_speech(cut, transcript)
-        start_ceiling = max(low, min(padded.start, speech_start))
-        end_floor = min(high, max(padded.end, speech_end))
-        start = snap_to_quiet(padded.start, low, start_ceiling, envelope, cfg.snap_window_s)
-        end = snap_to_quiet(padded.end, max(start, end_floor), high, envelope, cfg.snap_window_s)
-
-        if end - start < cfg.min_cut_s:
-            # Snapping moved the two points towards each other until almost
-            # nothing was left. Prefer a cut at a slightly louder point over no
-            # cut at all: a skipped cut means the exported audio disagrees with
-            # what the EDL -- and the review screen -- says is being removed.
-            # Without this, a WIDER snap window would skip MORE cuts, which is
-            # backwards.
-            start, end = padded.start, padded.end
-
-        if end - start < cfg.min_cut_s:
-            skipped.append(
-                (cut, f"only {(end - start) * 1000:.0f}ms available between the kept words")
-            )
-            continue
-
-        intervals.append(Interval(start, end))
+        intervals.append(Interval(*made))
 
     return merge_intervals(intervals), skipped
 

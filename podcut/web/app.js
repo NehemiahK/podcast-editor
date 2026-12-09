@@ -14,6 +14,10 @@ const el = {
   pop: $("pop"), banner: $("banner"), audio: $("audio"), detail: $("detail"),
   ask: $("ask"), instructions: $("instructions"), find: $("find"), askhint: $("askhint"),
   tidy: $("tidy"),
+  trim: $("trim"), trimWhy: $("trimwhy"), trimClose: $("trimclose"),
+  trimWords: $("trimwords"), trimWave: $("trimwave"), trimCanvas: $("trimcanvas"),
+  trimBand: $("trimband"), trimA: $("trimA"), trimB: $("trimB"),
+  trimRead: $("trimread"), trimHear: $("trimhear"), trimAuto: $("trimauto"),
   detailLengths: $("detail-lengths"), detailParts: $("detail-parts"),
   voices: $("voices"),
   settings: $("settings"), gear: $("gear"), gearHome: $("gear-home"),
@@ -66,6 +70,7 @@ const inApp = () => !!(window.pywebview && window.pywebview.api);
 
 const post = (p, body) => api(p, { method: "POST", body: body ? JSON.stringify(body) : "{}" });
 const put = (p, body) => api(p, { method: "PUT", body: JSON.stringify(body || {}) });
+const del = (p) => api(p, { method: "DELETE" });
 
 function fmt(s) {
   s = Math.max(0, Math.round(s || 0));
@@ -152,7 +157,9 @@ async function showHome() {
   el.recent.innerHTML = "";
   el.recentHead.style.display = list.length ? "" : "none";
   for (const p of list) {
-    const card = document.createElement("button");
+    // A row, not a button: the open action is a button and so are rename and
+    // delete, and a button inside a button is not a thing a browser allows.
+    const card = document.createElement("div");
     card.className = "card";
     const bits = [];
     if (p.duration) bits.push(fmt(p.duration));
@@ -160,12 +167,61 @@ async function showHome() {
     else if (p.n_cuts) bits.push(plural(p.n_cuts, "cut", "cuts"));
     else bits.push("no cuts yet");
     card.innerHTML =
-      `<span class="grow"><span class="name"></span><br><span class="meta"></span></span>`;
+      `<button class="open"><span class="grow">` +
+      `<span class="name"></span><br><span class="meta"></span></span></button>` +
+      `<button class="rowbtn rename" title="Rename this episode">Rename</button>` +
+      `<button class="rowbtn remove" title="Remove this episode from the list">Delete</button>`;
     card.querySelector(".name").textContent = p.name;
     card.querySelector(".meta").textContent = bits.join(" · ");
-    card.onclick = () => openProject(p.name).catch((e) => say(e.message));
+    card.querySelector(".open").onclick =
+      () => openProject(p.name).catch((e) => say(e.message));
+    card.querySelector(".rename").onclick = () => renameProject(p.name);
+    card.querySelector(".remove").onclick = () => removeProject(p.name, bits.join(" · "));
     el.recent.appendChild(card);
   }
+}
+
+function renameProject(name) {
+  const save = async () => {
+    const wanted = el.ovInput.value.trim();
+    modalClose();
+    if (!wanted || wanted === name) return;
+    try {
+      const got = await post(
+        `/api/projects/${encodeURIComponent(name)}/rename`, { name: wanted });
+      await showHome();
+      // A folder name cannot hold every character, so an apostrophe or a
+      // slash becomes an underscore. Better to say so than to let him wonder
+      // why the name on screen is not the one he typed.
+      if (got.name !== wanted) {
+        say(`Saved as “${got.name}” — a folder name can only have letters, ` +
+            "numbers, spaces, dots and dashes.", true);
+      }
+    } catch (e) { say(e.message); }
+  };
+  modal("Rename this episode",
+        "This is the name of its folder too, so keep it to letters, numbers and spaces.",
+        [{ label: "Save", primary: true, onClick: save },
+         { label: "Cancel", onClick: modalClose }],
+        { ask: true, value: name, placeholder: name });
+}
+
+// Deleting never erases the recording. It moves the folder aside, because the
+// original may be the only copy of it that exists.
+function removeProject(name, meta) {
+  modal(`Delete “${name}”?`,
+        `${meta}. The recording is not erased — the whole folder is moved into ` +
+        "a “.deleted” folder beside your episodes, so you can get it back from " +
+        "Finder if you want it.",
+        [{ label: "Cancel", onClick: modalClose },
+         { label: "Delete it", primary: true, onClick: async () => {
+             modalClose();
+             try {
+               const out = await del(`/api/projects/${encodeURIComponent(name)}`);
+               await showHome();
+               say(`“${out.deleted}” was moved aside, not erased.`, true);
+             } catch (e) { say(e.message); }
+           } }]);
 }
 
 async function importPath(path) {
@@ -846,6 +902,9 @@ el.doc.addEventListener("click", (e) => {
   showPop(span.getBoundingClientRect(), [
     ...(cut.source === "ai" && why ? [{ text: why }] : []),
     { label: "▶ Hear what was cut", onClick: () => playFrom(from, { until: to, through: true }) },
+    // Only for cuts that are actually being made: there are no edges to move
+    // on a cut that is switched off.
+    ...(cut.enabled ? [{ label: "⇤⇥ Adjust the edges", onClick: () => openTrim(cut) }] : []),
     { label: "↩ Put this back", onClick: async () => {
         hidePop();
         await refreshPlan(post(`${P()}/cuts/${cut.id}/enabled`, { enabled: false }));
@@ -1312,7 +1371,11 @@ document.addEventListener("keydown", (e) => {
     if (selectedRange()) { e.preventDefault(); cutSelection(); }
     return;
   }
-  if (e.key === "Escape") { hidePop(); window.getSelection().removeAllRanges(); }
+  if (e.key === "Escape") {
+    hidePop();
+    closeTrim();
+    window.getSelection().removeAllRanges();
+  }
 });
 
 // ---------------------------------------------------------------- updating
@@ -1443,3 +1506,192 @@ el.updateLater.onclick = hideUpdateStrip;
 })();
 
 window.podcut = { openProject, showHome, S };   // for the window shell and tests
+
+// ---------------------------------------------------------- trimming a cut
+//
+// Why this exists at all: a cut's edges are worked out from the words, padded
+// away from the neighbours and snapped into the nearest silence. That is right
+// nearly always and wrong exactly where it matters most -- at the edge of a
+// word, where the end of one and the start of the next are spoken as a single
+// sound. There is no clean millisecond there to find, so the only honest
+// answer is to let him put the edge where his ear says it goes.
+
+const T = {
+  cut: null, win: null, a: 0, b: 0, auto: null,
+  levels: [], words: [], minCut: 0.02, dirty: false,
+};
+
+const NUDGE_S = 0.02;        // one click, about one consonant
+const FINE_S = 0.005;        // with shift held
+
+const atX = (t) => {
+  const span = T.win.end - T.win.start || 1;
+  return ((t - T.win.start) / span) * el.trimWave.clientWidth;
+};
+const atT = (x) => {
+  const span = T.win.end - T.win.start || 1;
+  return T.win.start + (x / (el.trimWave.clientWidth || 1)) * span;
+};
+
+async function openTrim(cut) {
+  hidePop();
+  try {
+    const d = await api(`${P()}/cuts/${cut.id}/edges`);
+    Object.assign(T, {
+      cut, win: d.window, auto: d.automatic, a: d.now.start, b: d.now.end,
+      levels: d.levels || [], words: d.words || [],
+      minCut: d.min_cut_s || 0.02, dirty: false,
+    });
+    el.trimWhy.textContent = cut.note || WHY[cut.reason] || "this cut";
+    el.trim.classList.remove("hidden");
+    drawTrim();
+    el.trimA.focus();
+  } catch (e) { say(e.message); }
+}
+
+function closeTrim() {
+  el.trim.classList.add("hidden");
+  T.cut = null;
+}
+
+/** How quiet it is where an edge sits, 0..1, read off the drawn loudness. */
+function loudnessAt(t) {
+  if (!T.levels.length) return null;
+  const span = T.win.end - T.win.start || 1;
+  const i = Math.round(((t - T.win.start) / span) * (T.levels.length - 1));
+  return T.levels[Math.min(Math.max(i, 0), T.levels.length - 1)];
+}
+
+function drawTrim() {
+  const wave = el.trimWave, c = el.trimCanvas;
+  const w = wave.clientWidth, h = wave.clientHeight;
+  const dpr = window.devicePixelRatio || 1;
+  c.width = Math.max(1, Math.round(w * dpr));
+  c.height = Math.max(1, Math.round(h * dpr));
+  const g = c.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  const ink = getComputedStyle(document.body).getPropertyValue("--ink-soft").trim();
+  const n = T.levels.length;
+  if (n) {
+    g.fillStyle = ink;
+    const step = w / n;
+    for (let i = 0; i < n; i++) {
+      // Drawn from the middle outwards: a waveform, not a bar chart, because
+      // that is the shape everyone already knows how to read.
+      const tall = Math.max(1, T.levels[i] * (h - 6));
+      g.globalAlpha = 0.5;
+      g.fillRect(i * step, (h - tall) / 2, Math.max(1, step - 0.5), tall);
+    }
+    g.globalAlpha = 1;
+  } else {
+    g.fillStyle = ink;
+    g.globalAlpha = 0.3;
+    g.fillRect(0, h / 2 - 1, w, 2);
+    g.globalAlpha = 1;
+  }
+
+  el.trimBand.style.left = atX(T.a) + "px";
+  el.trimBand.style.width = Math.max(1, atX(T.b) - atX(T.a)) + "px";
+  el.trimA.style.left = atX(T.a) + "px";
+  el.trimB.style.left = atX(T.b) + "px";
+
+  // The words, laid out on the same timeline as the audio under them.
+  el.trimWords.innerHTML = "";
+  for (const word of T.words) {
+    const span = document.createElement("span");
+    span.className = "tw" + (word.cut ? " gone" : "");
+    span.textContent = word.text;
+    span.style.left = atX(word.start) + "px";
+    span.style.width = Math.max(6, atX(word.end) - atX(word.start)) + "px";
+    el.trimWords.appendChild(span);
+  }
+
+  const quiet = (t) => {
+    const v = loudnessAt(t);
+    if (v === null) return "";
+    return v < 0.12 ? "lands in silence" : v < 0.3 ? "lands in a breath" : "lands in speech";
+  };
+  const moved = T.cut && (T.cut.start_at !== null || T.cut.end_at !== null || T.dirty);
+  el.trimRead.textContent =
+    `cutting ${(T.b - T.a).toFixed(2)}s · start ${quiet(T.a)} · end ${quiet(T.b)}`
+    + (moved ? " · set by hand" : "");
+  el.trimAuto.disabled = !moved;
+}
+
+function moveEdge(which, to) {
+  const lo = T.win.start, hi = T.win.end;
+  if (which === "a") T.a = Math.min(Math.max(to, lo), T.b - T.minCut);
+  else T.b = Math.max(Math.min(to, hi), T.a + T.minCut);
+  T.dirty = true;
+  drawTrim();
+}
+
+async function saveTrim() {
+  if (!T.cut || !T.dirty) return;
+  T.dirty = false;
+  try {
+    await refreshPlan(post(`${P()}/cuts/${T.cut.id}/edges`, { start: T.a, end: T.b }));
+    // The plan is the truth about this cut now; keep the panel's copy in step.
+    const fresh = (S.plan.cuts || []).find((c) => c.id === T.cut.id);
+    if (fresh) T.cut = fresh;
+    drawTrim();
+  } catch (e) { say(e.message); }
+}
+
+for (const [grip, which] of [[el.trimA, "a"], [el.trimB, "b"]]) {
+  grip.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    grip.setPointerCapture(e.pointerId);
+    const rect = el.trimWave.getBoundingClientRect();
+    const move = (ev) => moveEdge(which, atT(ev.clientX - rect.left));
+    const up = (ev) => {
+      grip.releasePointerCapture(ev.pointerId);
+      grip.removeEventListener("pointermove", move);
+      grip.removeEventListener("pointerup", up);
+      saveTrim();
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("pointerup", up);
+  });
+  grip.addEventListener("keydown", (e) => {
+    const step = (e.shiftKey ? FINE_S : NUDGE_S) *
+      (e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0);
+    if (!step) return;
+    e.preventDefault();
+    moveEdge(which, (which === "a" ? T.a : T.b) + step);
+    saveTrim();
+  });
+}
+
+el.trim.addEventListener("click", (e) => {
+  const nudge = e.target.closest("[data-nudge]");
+  if (!nudge) return;
+  const [which, sign] = nudge.dataset.nudge.split("");
+  // "Cut more" means outwards on both sides, so the start goes back and the
+  // end goes forward. The arrows read as directions on the timeline either way.
+  const step = NUDGE_S * (sign === "-" ? -1 : 1);
+  moveEdge(which, (which === "a" ? T.a : T.b) + step);
+  saveTrim();
+});
+
+el.trimHear.onclick = async () => {
+  await saveTrim();
+  // No `through`, so playback skips what is being removed: what he hears is
+  // the join itself, with a run-up and a run-out either side of it.
+  playFrom(Math.max(0, T.a - 0.8), { until: T.b + 0.8 });
+};
+
+el.trimAuto.onclick = async () => {
+  if (!T.cut) return;
+  const id = T.cut.id;
+  try {
+    await refreshPlan(post(`${P()}/cuts/${id}/edges`, { reset: true }));
+    const fresh = (S.plan.cuts || []).find((c) => c.id === id);
+    if (fresh) await openTrim(fresh);
+  } catch (e) { say(e.message); }
+};
+
+el.trimClose.onclick = closeTrim;
+window.addEventListener("resize", () => { if (T.cut) drawTrim(); });

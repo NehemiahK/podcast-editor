@@ -45,6 +45,22 @@ comes from.
 """
 
 
+def _as_time(value: object) -> float | None:
+    """A stored edge time, or None. Anything unreadable means automatic."""
+    if value is None:
+        return None
+    try:
+        t = float(value)       # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return t if t == t and t >= 0.0 else None       # t != t catches NaN
+
+
+def hand_trimmed(cut: "Cut") -> bool:
+    """Has either edge been placed by hand?"""
+    return cut.start_at is not None or cut.end_at is not None
+
+
 def is_proposal(cut: "Cut") -> bool:
     """Is this cut still waiting for him to say yes or no?
 
@@ -72,6 +88,22 @@ class Cut:
     reason: str
     note: str = ""
     enabled: bool = True
+    start_at: float | None = None
+    end_at: float | None = None
+    """Edges placed by hand, in seconds, instead of worked out from the words.
+
+    A cut is a range of words, and the times are normally derived from them --
+    padded away from the neighbours and snapped into the nearest silence. That
+    is right nearly always and wrong at the edges of a word, where the vowel of
+    one word and the consonant of the next are spoken as one sound and no
+    choice of boundary is clean. Then the only answer is to let him place the
+    edge himself, by ear.
+
+    A hand-placed edge is used as given: no padding, no snapping. Snapping an
+    edge he just dragged would move it out from under him, which is the one
+    thing a manual control must never do. None on both means it is automatic,
+    which is how every cut starts and what "back to automatic" restores.
+    """
     proposed: bool = False
     """Suggested, not yet decided. Separate from `enabled` on purpose.
 
@@ -90,6 +122,8 @@ class Cut:
         note: str = "",
         enabled: bool = True,
         proposed: bool = False,
+        start_at: float | None = None,
+        end_at: float | None = None,
     ) -> "Cut":
         return Cut(
             id=uuid.uuid4().hex[:12],
@@ -100,6 +134,8 @@ class Cut:
             note=note,
             enabled=enabled,
             proposed=proposed,
+            start_at=start_at,
+            end_at=end_at,
         )
 
     def to_dict(self) -> dict:
@@ -112,6 +148,8 @@ class Cut:
             "note": self.note,
             "enabled": self.enabled,
             "proposed": self.proposed,
+            "start_at": self.start_at,
+            "end_at": self.end_at,
         }
 
     @classmethod
@@ -127,6 +165,8 @@ class Cut:
             # Absent in every EDL written before suggestions existed, and those
             # cuts were all decided, so False is the right default.
             proposed=bool(d.get("proposed", False)),
+            start_at=_as_time(d.get("start_at")),
+            end_at=_as_time(d.get("end_at")),
         )
 
 
@@ -249,6 +289,11 @@ def merge_overlapping(cuts: Iterable[Cut], transcript: Transcript) -> list[Cut]:
                 # merging can never silently stop removing something somebody
                 # asked to remove.
                 enabled=prev.enabled or cut.enabled,
+                # Each hand-placed edge belongs to the end it was placed at, so
+                # the merged cut keeps the start he set and the end he set,
+                # dropping whichever one is now in the middle.
+                start_at=prev.start_at,
+                end_at=(cut.end_at if cur_end > prev_end else prev.end_at),
             )
         else:
             out.append(cut)

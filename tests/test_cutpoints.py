@@ -521,3 +521,82 @@ def test_a_boundary_may_not_cross_into_a_kept_word():
         [cut(2, 2)], transcript, CFG, speech_envelope(words)
     )
     assert intervals[0].start >= 1.40 and intervals[0].end <= 1.70
+
+
+# ---------------------------------------------------------------------------
+# edges placed by hand
+#
+# A word boundary is often not a clean place to splice: the end of one word and
+# the start of the next are one sound, and no millisecond in there is right.
+# When he drags an edge, the maths stops guessing and does as it is told.
+
+
+def hand_fixture():
+    from .conftest import build_transcript, evenly_spaced
+
+    return build_transcript(evenly_spaced(10), duration=12.0)
+
+
+def test_a_hand_set_edge_is_used_exactly_as_given():
+    from podcut.cutpoints import SpliceConfig, cuts_to_intervals
+    from podcut.edl import Cut
+
+    tr = hand_fixture()
+    cut = Cut.new(4, 5, "user", "other", start_at=3.21, end_at=4.37)
+    intervals, skipped = cuts_to_intervals([cut], tr, SpliceConfig())
+    assert skipped == []
+    assert intervals[0].start == pytest.approx(3.21)
+    assert intervals[0].end == pytest.approx(4.37)
+
+
+def test_only_the_edge_he_moved_is_taken_over():
+    """He drags one handle; the other stays wherever the maths put it."""
+    from podcut.cutpoints import SpliceConfig, cuts_to_intervals
+    from podcut.edl import Cut
+
+    tr = hand_fixture()
+    cfg = SpliceConfig()
+    auto, _ = cuts_to_intervals([Cut.new(4, 5, "user", "other")], tr, cfg)
+    one, _ = cuts_to_intervals(
+        [Cut.new(4, 5, "user", "other", start_at=3.21)], tr, cfg)
+    assert one[0].start == pytest.approx(3.21)
+    assert one[0].end == pytest.approx(auto[0].end)
+
+
+def test_a_hand_set_edge_may_cross_into_a_word_being_kept():
+    """The whole reason to drag an edge is that the clean join is inside the
+    next word. Refusing to cross would refuse the feature."""
+    from podcut.cutpoints import SpliceConfig, cut_bounds, cuts_to_intervals
+    from podcut.edl import Cut
+
+    tr = hand_fixture()
+    low, high = cut_bounds(Cut.new(4, 5, "user", "other"), tr)
+    cut = Cut.new(4, 5, "user", "other", start_at=low - 0.15, end_at=high + 0.15)
+    intervals, skipped = cuts_to_intervals([cut], tr, SpliceConfig())
+    assert skipped == []
+    assert intervals[0].start < low
+    assert intervals[0].end > high
+
+
+def test_a_hand_set_edge_is_held_inside_the_episode():
+    from podcut.cutpoints import SpliceConfig, cuts_to_intervals
+    from podcut.edl import Cut
+
+    tr = hand_fixture()
+    cut = Cut.new(4, 5, "user", "other", start_at=-5.0, end_at=999.0)
+    intervals, _ = cuts_to_intervals([cut], tr, SpliceConfig())
+    assert intervals[0].start == pytest.approx(0.0)
+    assert intervals[0].end == pytest.approx(tr.duration)
+
+
+def test_asking_for_the_automatic_edges_ignores_the_hand_set_ones():
+    """What the panel shows as "automatic", and what going back restores."""
+    from podcut.cutpoints import SpliceConfig, edges_for
+    from podcut.edl import Cut
+
+    tr = hand_fixture()
+    cfg = SpliceConfig()
+    plain = edges_for(Cut.new(4, 5, "user", "other"), tr, cfg)
+    moved = Cut.new(4, 5, "user", "other", start_at=3.21, end_at=4.37)
+    assert edges_for(moved, tr, cfg, by_hand=False) == plain
+    assert edges_for(moved, tr, cfg) == (3.21, 4.37)

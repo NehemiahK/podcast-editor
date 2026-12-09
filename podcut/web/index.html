@@ -76,6 +76,38 @@
 
 <div id="pop"></div>
 
+<!-- Adjusting one cut's edges by ear. A word boundary is often not a clean
+     place to splice, and when it is not, no amount of cleverness beats being
+     able to move the edge yourself and listen. -->
+<div id="trim" class="hidden" role="dialog" aria-label="Adjust the edges of this cut">
+  <div class="trimtop">
+    <span id="trimwhy"></span>
+    <button id="trimclose" class="plain" title="Close (Esc)">Done</button>
+  </div>
+  <div id="trimwords"></div>
+  <div id="trimwave">
+    <canvas id="trimcanvas"></canvas>
+    <div id="trimband"></div>
+    <button id="trimA" class="grip" aria-label="Where the cut starts"></button>
+    <button id="trimB" class="grip" aria-label="Where the cut ends"></button>
+  </div>
+  <div class="trimrow">
+    <span class="trimnudge">
+      Start <button data-nudge="a-" title="Cut a little more">&#9664;</button><button
+        data-nudge="a+" title="Cut a little less">&#9654;</button>
+    </span>
+    <span id="trimread"></span>
+    <span class="trimnudge">
+      <button data-nudge="b-" title="Cut a little less">&#9664;</button><button
+        data-nudge="b+" title="Cut a little more">&#9654;</button> End
+    </span>
+  </div>
+  <div class="trimrow">
+    <button id="trimhear" class="primary">&#9654; Hear the join</button>
+    <button id="trimauto">Back to automatic</button>
+  </div>
+</div>
+
 <div id="settings" class="sheet">
   <div class="box">
     <h2>Settings</h2>

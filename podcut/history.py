@@ -139,6 +139,35 @@ class EditHistory:
         self.do(label, mutate)
         return True
 
+    def set_cut_edges(
+        self,
+        cut_id: str,
+        start: float | None,
+        end: float | None,
+        transcript: Transcript,
+    ) -> bool:
+        """Place this cut's edges by hand, or (None, None) hand them back.
+
+        One undo step for the pair, because moving one edge and then the other
+        is one adjustment to him, not two.
+        """
+        found = next((c for c in self.edl.cuts if c.id == cut_id), None)
+        if found is None:
+            return False
+        text = ""
+        if transcript.has_word(found.start_word_id):
+            text = transcript.text_between(found.start_word_id, found.end_word_id)
+        verb = "adjust the edges of" if start is not None or end is not None else "re-trim"
+        label = f"{verb} {text[:24]!r}" if text else verb
+
+        def mutate(edl: EDL) -> None:
+            for i, c in enumerate(edl.cuts):
+                if c.id == cut_id:
+                    edl.cuts[i] = replace(c, start_at=start, end_at=end)
+
+        self.do(label, mutate)
+        return True
+
     def set_tidy_enabled(self, enabled: bool) -> int:
         """Switch the whole filler-and-stutter group on or off in one step.
 

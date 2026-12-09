@@ -24,7 +24,10 @@ The guiding rule is built into the structure, not just the docs:
   snaps them into silence and crossfades the joins.
 - The window adds **no editing logic of its own**. It toggles `enabled` on
   cuts and adds `source: "user"` ones; every decision about where a cut
-  actually lands is made in `podcut/cutpoints.py`, where it is tested.
+  actually lands is made in `podcut/cutpoints.py`, where it is tested. The one
+  exception is deliberate and is the point of it: when he drags a cut's edge
+  by hand, the time he put it at is the answer, and `cutpoints.py` uses it as
+  given rather than deriving one — [section 8e](#8e-moving-an-edge-by-hand).
 - The original file is copied once, made read-only, hashed, and never written
   to again. `podcut verify` re-hashes it on demand.
 
@@ -1383,6 +1386,56 @@ tell a correct widening from a broken one. It passed both.
 It now spaces sentence ends at 250ms and ordinary words at 20ms, which is
 roughly what the real episode does. Two tests failed the moment it did, which
 is the entire point.
+
+## 8e. Moving an edge by hand
+
+Everything up to here is the app choosing cut points for him. Section 6
+describes the chain: the words give a range, padding pushes it away from the
+neighbours, snapping slides it into the nearest quiet spot. On the real
+episode that chain puts 77% of joins in silence.
+
+The other 23% are not a tuning problem. Where one word runs into the next —
+the vowel of one and the consonant of the next spoken as a single sound —
+there is no millisecond in between that is clean, because there is no "in
+between". A wider snap window does not find one; it only travels further
+looking. Two things can be done about that case, and only one of them works:
+keep improving the guess, or stop guessing and hand him the control.
+
+So a cut can now carry `start_at` / `end_at`: edges placed by hand, in
+seconds, used exactly as given. No padding, no snapping. Snapping an edge he
+has just dragged would move it out from under him, which is the one thing a
+manual control must never do.
+
+Three decisions worth recording:
+
+**A hand-set edge may cross into a word being kept.** Every automatic edge is
+clamped so it cannot eat into its neighbours. A hand-set one is clamped only
+to the episode. This looks like dropping a safety rail and is the opposite:
+the whole reason to reach for the handle is that the clean join lies a few
+milliseconds inside the next word. Refusing to cross would refuse the
+feature. What bounds the damage is the panel — he can only drag within 0.6s
+either side of where the automatic edges were, so an unnoticed slip cannot
+swallow a word.
+
+**`None` means automatic, and it is the default.** Not "automatic" as a flag
+beside a stored pair of times, which would leave two things to keep in step
+and a question about which wins. An edge is either a number he put there or
+it is not there at all. "Back to automatic" writes `None` and the maths takes
+over again, with nothing left behind.
+
+**The panel shows loudness, not a waveform it had to go and compute.** The
+envelope is already on disk — RMS frames at a fixed hop, about 3 MB for 70
+minutes, saved when the episode is imported because snapping needs it. The
+same file answers "how loud is it here" for the drawing. Each pixel column is
+the loudest frame under it rather than the mean: a waveform drawn from means
+is a flat sausage, and the one thing the eye is looking for is where the
+speech stops.
+
+The readout says whether each edge lands in silence, in a breath, or in
+speech, read off the same numbers that are drawn. That matters more than it
+sounds: he is not an audio engineer and "lands in speech" is the actual
+reason a join clicks. It is the panel telling him what is wrong in the words
+he would use himself.
 
 ## 9. When something goes wrong
 

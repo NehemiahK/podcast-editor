@@ -794,3 +794,143 @@ def test_turning_a_suggestion_down_stops_it_asking(client, workspace):
     assert out["n_proposed"] == 0
     assert out["cuts"][0]["enabled"] is False
     assert out["cuts"][0]["proposed"] is False
+
+
+# ---------------------------------------------------------------------------
+# adjusting a cut's edges, renaming and deleting an episode
+
+
+def test_the_trim_panel_gets_what_it_needs_to_draw(client, workspace):
+    from podcut.edl import Cut
+    from podcut.project import Project
+
+    project = Project.open(workspace / "ep")
+    edl = project.load_edl()
+    edl.cuts = [Cut.new(3, 5, "user", "other", "mine")]
+    project.save_edl(edl)
+    cut_id = client.get("/api/projects/ep/plan").json()["cuts"][0]["id"]
+
+    d = client.get(f"/api/projects/ep/cuts/{cut_id}/edges").json()
+    assert d["by_hand"] is False
+    # The window reaches past the cut on both sides, which is what makes it
+    # possible to drag an edge into the neighbouring word.
+    assert d["window"]["start"] < d["automatic"]["start"]
+    assert d["window"]["end"] > d["automatic"]["end"]
+    assert d["now"] == d["automatic"]
+    # And the words either side, marked for which are going.
+    assert any(w["cut"] for w in d["words"])
+    assert any(not w["cut"] for w in d["words"])
+
+
+def test_moving_an_edge_moves_the_audio_and_can_be_undone(client, workspace):
+    from podcut.edl import Cut
+    from podcut.project import Project
+
+    project = Project.open(workspace / "ep")
+    edl = project.load_edl()
+    edl.cuts = [Cut.new(3, 5, "user", "other", "mine")]
+    project.save_edl(edl)
+
+    before = client.get("/api/projects/ep/plan").json()
+    cut_id = before["cuts"][0]["id"]
+    auto = client.get(f"/api/projects/ep/cuts/{cut_id}/edges").json()["automatic"]
+
+    out = client.post(f"/api/projects/ep/cuts/{cut_id}/edges",
+                      json={"start": auto["start"], "end": auto["end"] + 0.2}).json()
+    assert out["cuts"][0]["end_at"] == pytest.approx(auto["end"] + 0.2)
+    assert out["edited_seconds"] < before["edited_seconds"], "it removes more now"
+
+    back = client.post("/api/projects/ep/undo").json()
+    assert back["cuts"][0]["end_at"] is None
+    assert back["edited_seconds"] == pytest.approx(before["edited_seconds"])
+
+
+def test_handing_the_edges_back_to_the_maths(client, workspace):
+    from podcut.edl import Cut
+    from podcut.project import Project
+
+    project = Project.open(workspace / "ep")
+    edl = project.load_edl()
+    edl.cuts = [Cut.new(3, 5, "user", "other", "mine", start_at=1.0, end_at=1.5)]
+    project.save_edl(edl)
+    cut_id = client.get("/api/projects/ep/plan").json()["cuts"][0]["id"]
+
+    out = client.post(f"/api/projects/ep/cuts/{cut_id}/edges", json={"reset": True}).json()
+    assert out["cuts"][0]["start_at"] is None
+    assert out["cuts"][0]["end_at"] is None
+
+
+def test_a_backwards_or_out_of_range_edge_is_refused(client, workspace):
+    from podcut.edl import Cut
+    from podcut.project import Project
+
+    project = Project.open(workspace / "ep")
+    edl = project.load_edl()
+    edl.cuts = [Cut.new(3, 5, "user", "other", "mine")]
+    project.save_edl(edl)
+    cut_id = client.get("/api/projects/ep/plan").json()["cuts"][0]["id"]
+    url = f"/api/projects/ep/cuts/{cut_id}/edges"
+
+    assert client.post(url, json={"start": 2.0, "end": 1.0}).status_code == 400
+    assert client.post(url, json={"start": 0.0, "end": 9e9}).status_code == 400
+    assert client.post(url, json={"start": "soon", "end": 2.0}).status_code == 400
+
+
+def test_renaming_an_episode_moves_its_folder(client, workspace):
+    out = client.post("/api/projects/ep/rename", json={"name": "Shabbos special"}).json()
+    assert out["name"] == "Shabbos special"
+    assert (workspace / "Shabbos special" / "project.json").exists()
+    assert not (workspace / "ep").exists()
+    assert "Shabbos special" in [p["name"] for p in client.get("/api/projects").json()]
+
+
+def test_a_rename_cannot_escape_the_episodes_folder(client, workspace):
+    """The name becomes a directory name, so this is the one that matters.
+
+    A name with a slash in it is not refused, it is defanged -- the slash
+    becomes an underscore, the same as every other character a folder name
+    should not carry. What must never happen is a folder outside the episodes
+    folder, whatever he types.
+    """
+    before = sorted(p.name for p in workspace.parent.iterdir())
+
+    for bad in ("..", "   ", "", "a/../../b"):
+        assert client.post("/api/projects/ep/rename",
+                           json={"name": bad}).status_code == 400, bad
+    assert (workspace / "ep" / "project.json").exists()
+
+    out = client.post("/api/projects/ep/rename", json={"name": "../escaped"}).json()
+    assert out["name"] == "_escaped", "defanged, and he is told the name he got"
+    assert (workspace / "_escaped" / "project.json").exists()
+    assert sorted(p.name for p in workspace.parent.iterdir()) == before
+
+
+def test_a_rename_says_which_name_it_actually_used(client, workspace):
+    """An apostrophe cannot go in the folder name, so it becomes an
+    underscore -- and the answer carries the real name, so the page can say
+    so rather than quietly showing something he did not type."""
+    out = client.post("/api/projects/ep/rename", json={"name": "Dad's episode"}).json()
+    assert out["name"] == "Dad_s episode"
+
+
+def test_a_rename_onto_an_existing_episode_is_refused(client, workspace):
+    (workspace / "other").mkdir()
+    (workspace / "other" / "project.json").write_text("{}")
+    assert client.post("/api/projects/ep/rename", json={"name": "other"}).status_code == 409
+    assert (workspace / "ep" / "project.json").exists()
+
+
+def test_deleting_an_episode_keeps_the_recording(client, workspace):
+    """The app's one promise is that it never destroys a recording."""
+    out = client.delete("/api/projects/ep").json()
+    assert out["deleted"] == "ep"
+    assert not (workspace / "ep").exists()
+    assert client.get("/api/projects").json() == []
+
+    kept = list((workspace / ".deleted").glob("ep-*"))
+    assert len(kept) == 1
+    assert (kept[0] / "project.json").exists()
+
+
+def test_deleting_an_episode_that_is_not_there(client):
+    assert client.delete("/api/projects/nope").status_code == 404

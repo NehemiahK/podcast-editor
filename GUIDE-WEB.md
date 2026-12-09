@@ -32,6 +32,11 @@ minutes and tells you how much longer it has to go.
 You can close the tab and come back — it keeps going without you.
 **This happens once per episode.** Opening the same one again is instant.
 
+Each episode in the list has **Rename** and **Delete** beside it. Deleting
+does not erase the recording: the whole folder is moved into a folder called
+`.deleted` next to your episodes, so you can fetch it back in Finder if you
+change your mind.
+
 ---
 
 ## Editing
@@ -45,6 +50,17 @@ press ⌘Z to undo, as many times as you like.
 
 **To hear it:** press the play button, or the space bar. Playing skips
 straight over anything you've cut, so you hear the edited version.
+
+**If a cut sounds rough:** click the cut words and choose **Adjust the
+edges**. A panel opens showing the sound itself for those few seconds, with
+the words above it and a shaded band over what is being removed. Drag either
+edge of the band, or use the small arrows, until the join sounds right — the
+readout tells you whether each edge lands in silence, in a breath, or in the
+middle of someone speaking. **Hear the join** plays it. **Back to automatic**
+puts it back the way the app had it.
+
+This is for the handful of cuts where one word runs into the next and there
+is no clean gap between them. Most cuts never need it.
 
 **Put everything back** undoes every cut at once, if it gets away from you.
 
