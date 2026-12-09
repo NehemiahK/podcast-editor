@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable, Literal
 
-from .transcript import Transcript, whole_sentences
+from .transcript import Transcript, widen_to_boundaries
 
 Source = Literal["ai", "user"]
 Reason = Literal["filler", "retake", "instruction", "other"]
@@ -208,6 +208,10 @@ def merge_overlapping(cuts: Iterable[Cut], transcript: Transcript) -> list[Cut]:
     The merged cut keeps the earliest start and latest end. Its reason is the
     first contributor's; notes are joined. "user" wins over "ai" as the source,
     so a merged cut is never presented as purely the AI's idea.
+
+    Cuts that are still suggestions never fuse with cuts that are not: a
+    suggested passage sits over the filler cuts inside it, and answering it is
+    what collapses the two (see EditHistory.set_enabled).
     """
     ordered = [c for c in sort_cuts(cuts, transcript) if transcript.has_word(c.start_word_id)]
     out: list[Cut] = []
@@ -218,6 +222,17 @@ def merge_overlapping(cuts: Iterable[Cut], transcript: Transcript) -> list[Cut]:
         prev = out[-1]
         prev_end = transcript.position(prev.end_word_id)
         cur_start = transcript.position(cut.start_word_id)
+        # A suggestion and a decided cut are different kinds of thing, so they
+        # never fuse. Fusing them was wrong in both directions: an unanswered
+        # passage swallowing the filler cuts inside it came out enabled and
+        # cut itself, and the other way round an answered cut would have gone
+        # back to being a question. On the real episode every passage the
+        # model proposed contained filler cuts, so this was not an edge case:
+        # it applied both of them unasked, which is the one thing the pass
+        # exists not to do.
+        if prev.proposed != cut.proposed:
+            out.append(cut)
+            continue
         if cur_start <= prev_end + 1:
             cur_end = transcript.position(cut.end_word_id)
             end_word_id = (
@@ -229,12 +244,11 @@ def merge_overlapping(cuts: Iterable[Cut], transcript: Transcript) -> list[Cut]:
                 end_word_id=end_word_id,
                 source="user" if "user" in (prev.source, cut.source) else prev.source,
                 note="; ".join(dict.fromkeys(notes)),
-                # Two rules, both one-way. An enabled cut wins, so merging can
-                # never silently stop removing something somebody asked to
-                # remove; and the merged cut is only still a question if both
-                # halves were, so an answered cut is never asked about again.
+                # Both halves agree about being a suggestion by now, so only
+                # `enabled` has to be decided: the enabled one wins, and
+                # merging can never silently stop removing something somebody
+                # asked to remove.
                 enabled=prev.enabled or cut.enabled,
-                proposed=prev.proposed and cut.proposed,
             )
         else:
             out.append(cut)
@@ -314,7 +328,7 @@ def validate_cuts(
                     Rejection("bad_reason", f"reason {reason!r} is not a passage reason", raw)
                 )
                 continue
-            a, b = whole_sentences(transcript.words, a, b)
+            a, b = widen_to_boundaries(transcript.words, a, b)
             if b - a + 1 < MIN_REGION_WORDS:
                 rejections.append(
                     Rejection(

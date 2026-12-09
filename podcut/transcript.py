@@ -219,19 +219,86 @@ def sentence_starts(words: Sequence["Word"]) -> set[int]:
     }
 
 
-def whole_sentences(
-    words: Sequence["Word"], first: int, last: int
-) -> tuple[int, int]:
-    """Widen the positions [first, last] out to cover whole sentences.
+MIN_PAUSE_S = 0.2
+"""A gap this long counts as a boundary, the same as a full stop does."""
 
-    A region cut removes complete sentences or nothing. Widening rather than
-    narrowing is deliberate: it can never leave a half sentence behind, which
-    is the one outcome that makes the export ungrammatical. The caller still
-    checks the result against its own length limit.
+WIDEN_BUDGET = 50
+"""How far a region may be stretched, in words, to reach a clean join.
+
+Punctuation alone was not enough, and the real episode is why. The median
+sentence there is 12 words, but 46% of the episode sits inside a "sentence"
+of more than 100 words, because whisper stops punctuating long conversational
+stretches. Widening to punctuation turned a forty-word digression into a
+309-word cut that took the good material either side of it with it.
+
+Measured over 400 synthetic proposals of 30-60 words across the episode,
+against widening to punctuation alone:
+
+    words added      median    90th    worst
+    punctuation           0     110      403
+    this                  0      33       49
+
+    joins landing in 50ms+ of silence:  77% either way
+
+So the cap costs nothing in join quality and bounds the damage at about
+twenty seconds. Fifty was chosen for that: at 30 the joins fall to 68%.
+"""
+
+
+def pauses(words: Sequence["Word"], least: float = MIN_PAUSE_S) -> set[int]:
+    """Indices preceded by an audible gap.
+
+    Most word-to-word gaps are exactly zero -- whisper hands out contiguous
+    times within a phrase -- so this finds 658 boundaries in 11,001 words
+    against 348 full stops, and more than half of those are places the
+    punctuation never marked.
+    """
+    return {
+        i
+        for i in range(1, len(words))
+        if words[i].start - words[i - 1].end > least
+    }
+
+
+def widen_to_boundaries(
+    words: Sequence["Word"], first: int, last: int, budget: int = WIDEN_BUDGET
+) -> tuple[int, int]:
+    """Widen [first, last] out to the quietest place within reach.
+
+    A splice sounds clean when it lands in silence. Punctuation used to stand
+    in for that, on the grounds that a full stop has a median 220ms gap after
+    it against 0ms for an ordinary word boundary -- but it is only a proxy,
+    and on this transcript the proxy fails for nearly half the episode, where
+    whisper simply stops punctuating. So this looks at the silence itself and
+    takes the biggest gap it can reach, which is a full stop where there is
+    one and a breath where there is not.
+
+    Widening never runs past `budget` words, because a cut that swallows a
+    minute of good material to find a better join is the worse answer. See
+    WIDEN_BUDGET: the cap turns out to cost nothing in join quality.
     """
     if not words:
         return first, last
-    bounds = sorted(sentence_starts(words) | {len(words)})
-    start = max((b for b in bounds if b <= first), default=0)
-    end = min((b for b in bounds if b > last), default=len(words))
-    return start, end - 1
+
+    def gap(i: int) -> float:
+        if i <= 0 or i >= len(words):
+            # The ends of the episode need no splice at all, so they are a
+            # clean join -- but only as good as a pause, never better. Making
+            # them unbeatable pulled every cut near the start of an episode
+            # out to the first word, which is the over-reaching this is here
+            # to stop.
+            return MIN_PAUSE_S
+        return words[i].start - words[i - 1].end
+
+    # Leftwards from `first`, rightwards from `last + 1`; both name the
+    # position that starts the kept text, so the range is [start, end - 1].
+    def reach(origin: int, step: int) -> int:
+        limit = max(0, min(len(words), origin + step * budget))
+        in_reach = [i for i in range(origin, limit + step, step)
+                    if 0 <= i <= len(words)]
+        if not in_reach:
+            return origin
+        # Quietest wins; a tie goes to the one that cuts least.
+        return max(in_reach, key=lambda i: (round(gap(i), 3), -abs(i - origin)))
+
+    return reach(first, -1), reach(last + 1, 1) - 1
