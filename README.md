@@ -949,6 +949,38 @@ to a listener, come out at 1 voice at threshold 0.9 and 3 at 0.5 — the
 opposite direction from the real episode above. Told "2", the same file is
 labelled turn for turn perfectly. Tune on real recordings only.
 
+*And then the default stopped being a default.* Everything above tunes the
+guess. Two later results say the guess is not worth tuning:
+
+| material | people actually talking | found at threshold 0.9 |
+|---|---|---|
+| the excerpt the table above was tuned on | 2 | 2 ✓ |
+| the same interview, all 70 minutes | 2 | **3** |
+| a 50-second two-person clip | 2 | **1** |
+
+The 70-minute result had been sitting in plain sight: `speakers.json` for
+that episode reads `{"3": "Speaker 1"}` — the editor renaming Speaker 3 to
+match Speaker 1, which is a person saying by hand "these two are the same
+voice". The failure was already being worked around before it was noticed.
+
+The two misses go in opposite directions, which is what settles it. On the
+50-second clip the thresholds that give the right answer are 0.70–0.80;
+below 0.65 it finds three, at 0.85 and above it finds one. The full
+interview needs a value at the other end. There is no setting that is right
+for both, so there is nothing to tune — one value cannot serve material that
+disagrees about which way it is wrong.
+
+So the count is no longer guessed. **Importing an episode asks how many
+people are talking, with 2 filled in**, and the number goes to the diarizer
+with the transcription request. "Work it out itself" is still there for
+anyone who wants the old behaviour, and the **"N voices — change"** control
+still re-labels afterwards without re-transcribing.
+
+Asking is not a retreat to a dialog box. It is the one question the person
+editing can always answer — he knows who was in the room, and he does not
+know what a clustering threshold is — and it is asked once, at the only
+moment when the answer is already in his head.
+
 *The handovers are the hard part, and whisper is the reason.* The model says
 who is talking to within a few hundred milliseconds, which is not good enough
 to land between two words — so a sentence would come out split as "whether it

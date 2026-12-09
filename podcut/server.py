@@ -273,6 +273,26 @@ def speaker_state(session: Session) -> dict:
     }
 
 
+def speaker_count(payload: dict | None, default: int = 0) -> int:
+    """How many voices the caller says are in the episode. 0 = work it out.
+
+    Shared by the relabel endpoint and by transcription, so a typo is
+    answered the same way whichever one he reached it through.
+    """
+    requested = (payload or {}).get("n_speakers", default)
+    if isinstance(requested, bool) or not isinstance(requested, (int, float, str)):
+        raise HTTPException(400, "n_speakers must be a whole number")
+    try:
+        n = int(requested)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "n_speakers must be a whole number")
+    # An upper bound because the cost is real and a typo should not
+    # become a ten-minute clustering run on a long episode.
+    if not 0 <= n <= 10:
+        raise HTTPException(400, "n_speakers must be between 0 and 10 (0 = work it out)")
+    return n
+
+
 def safe_name(name: str) -> str:
     """Project names become directory names, so keep them boring."""
     cleaned = re.sub(r"[^A-Za-z0-9._ -]", "_", (name or "").strip())
@@ -835,17 +855,7 @@ def create_app(
         # The number is checked first, before the project is even looked at:
         # a typo should come back as a complaint about the typo, whatever
         # state the episode is in.
-        requested = (payload or {}).get("n_speakers", 0)
-        if isinstance(requested, bool) or not isinstance(requested, (int, float, str)):
-            raise HTTPException(400, "n_speakers must be a whole number")
-        try:
-            n_speakers = int(requested)
-        except (TypeError, ValueError):
-            raise HTTPException(400, "n_speakers must be a whole number")
-        # An upper bound because the cost is real and a typo should not
-        # become a ten-minute clustering run on a long episode.
-        if not 0 <= n_speakers <= 10:
-            raise HTTPException(400, "n_speakers must be between 0 and 10 (0 = work it out)")
+        n_speakers = speaker_count(payload)
 
         session = store.session(name)
         if session.transcript is None:
@@ -1336,9 +1346,20 @@ def create_app(
         return job
 
     @app.post("/api/projects/{name}/transcribe")
-    def start_transcribe(name: str) -> dict:
+    def start_transcribe(name: str, payload: dict | None = None) -> dict:
+        """Write out the words, and label the voices.
+
+        The speaker count comes in with the request rather than being worked
+        out, because working it out is the part that goes wrong. On a real
+        two-person interview the automatic pass found three voices; on a
+        two-person test clip it found one. Asking is both more accurate and
+        the one question the person editing can always answer. 0 still means
+        work it out, for anyone who would rather it guessed.
+        """
+        n_speakers = speaker_count(payload)
         session = store.session(name)
         s = settings()
+        diarize_cfg = replace(s.diarize, n_speakers=n_speakers)
 
         def work(job: Job) -> None:
             from .transcribe import transcribe_and_label
@@ -1351,7 +1372,7 @@ def create_app(
                 job.message = f"{msg} \u2014 {left}" if left else msg
 
             transcript, note = transcribe_and_label(
-                str(session.project.original_path), s.whisper, s.diarize, progress
+                str(session.project.original_path), s.whisper, diarize_cfg, progress
             )
             transcript.save(session.project.transcript_path)
 
