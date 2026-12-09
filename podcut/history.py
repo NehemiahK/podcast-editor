@@ -125,9 +125,16 @@ class EditHistory:
         label = f"{verb} {text[:28]!r}" if text else verb
 
         def mutate(edl: EDL) -> None:
+            from .edl import merge_overlapping
+
             for i, c in enumerate(edl.cuts):
                 if c.id == cut_id:
                     edl.cuts[i] = replace(c, enabled=enabled, proposed=False)
+            if found.proposed and enabled:
+                # Now that it is a cut like any other, the small filler cuts
+                # it was sitting over can fold into it. They could not while
+                # it was still a question.
+                edl.cuts = merge_overlapping(edl.cuts, transcript)
 
         self.do(label, mutate)
         return True

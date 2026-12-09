@@ -1309,6 +1309,81 @@ the Volume commit behaviour under real concurrency.
 
 ---
 
+## 8d. What the first real passage pass taught
+
+It cost 19 cents and was worth several times the money, because everything
+below was invisible until a real model met a real episode. Both failures were
+in our code. Neither was in the model's judgement, which was sound.
+
+### A suggestion that cut itself
+
+The passage pass exists so that nothing is removed until he says so. On its
+first real run it removed six and a half minutes unasked.
+
+`merge_overlapping` fuses cuts that touch, and a merged cut took its state
+from whichever came first. Every passage the model proposed had filler cuts
+inside it — of course it did, there were 186 of them in seventy minutes — so
+each suggestion swallowed one and came out `enabled` and decided. Not an edge
+case: it hit 100% of proposals.
+
+The test that was supposed to cover this had a suggestion merging with one of
+the *user's* cuts, where "the enabled one wins" is the right answer. Against
+the AI's own filler cuts the same rule was catastrophic. A test can only find
+the shape it was written for, and the shape it was written for was the one I
+had thought of.
+
+Suggestions and decided cuts no longer fuse at all. A passage sits over the
+filler cuts inside it, and accepting it is what collapses them together.
+
+### Widening to punctuation, in a transcript that is not punctuated
+
+The regions pass widens whatever the model names out to a clean boundary, so
+the splice lands in a pause rather than between two coarticulated words. That
+was measured and right: a full stop has a median 220ms gap after it, an
+ordinary word boundary 0ms.
+
+What it missed is that the punctuation has to be there. Whisper gives up on
+it during long conversational stretches, and on this episode:
+
+| | |
+|---|---|
+| median "sentence" | 12 words |
+| 90th percentile | 77 words |
+| longest | 425 words |
+| words inside a "sentence" over 100 words | 5,169 of 11,001 — **46%** |
+
+Both proposals landed in such a stretch, so widening inflated them to fill it.
+A forty-word digression became a 309-word, two-minute cut that took a good
+line about hypocrisy and a whole substantive exchange with it. The pass looked
+greedy. It was not; the widening was.
+
+The fix is to stop using the proxy and look at the silence itself: widen to
+the quietest point within reach, which is a full stop where there is one and a
+breath where there is not — and cap the reach, because a cut that swallows a
+minute of good material to find a better join is the worse answer. Over 400
+synthetic proposals of 30–60 words across the real episode:
+
+| | words added (median) | 90th | worst | joins landing in 50ms+ of silence |
+|---|---|---|---|---|
+| punctuation only | 0 | +110 | +403 | 77% |
+| quietest within 50 words | 0 | +33 | +49 | 77% |
+
+The cap costs nothing in join quality and bounds the damage at about twenty
+seconds. The real digression went from 309 words to 80.
+
+### And a fourth time, in the tests
+
+Section 8 already records twice that a synthetic fixture can agree with the
+code and with reality and still be wrong. The region fixture here gave every
+word the same 0.1s gap, which is not how speech sounds — words inside a phrase
+run together and a full stop is followed by a breath. With one uniform gap
+there is no quiet place in the transcript to cut, so the fixture could not
+tell a correct widening from a broken one. It passed both.
+
+It now spaces sentence ends at 250ms and ordinary words at 20ms, which is
+roughly what the real episode does. Two tests failed the moment it did, which
+is the entire point.
+
 ## 9. When something goes wrong
 
 ### The window
@@ -1509,12 +1584,11 @@ Known limits, in the order I would fix them:
   the obvious next piece of work. Labelling can be turned off with
   `PODCUT_DIARIZE=0` to get the other 7 minutes back, at the cost of "who said
   this" on each paragraph.
-- **The AI pass has run, but only on a 50-second sample.** It proposed 11
-  cuts on it and every one was a correct decision: fillers and stutters,
-  second take kept, deliberate repetition left alone. It has still never met a
-  real episode, and two bugs stood between it and its first real request — the
-  CLI never read the key out of the Keychain, and the forced `tool_choice` the
-  request used is rejected outright by the current models (section 7).
+- **The passage pass has now met a real episode, and it found two things.**
+  80,805 input tokens, 19 cents, four chunks, nothing rejected. It proposed
+  two passages in seventy minutes — the right restraint — and both reasons
+  were accurate and specific. It also broke twice, and both breaks were ours,
+  not the model's. See section 8d.
 
 The one question the PRD left open — **should the AI run automatically on
 import, or only when he asks?** — is settled: it stays a button. Nothing

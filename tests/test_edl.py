@@ -130,14 +130,23 @@ def test_format_lines_can_be_limited_to_a_window():
 # between two coarticulated words.
 
 
-def speech(text: str, word_s: float = 0.4, gap_s: float = 0.1):
-    """A transcript from a sentence of prose, contiguous in time."""
+def speech(text: str, word_s: float = 0.4,
+           gap_s: float = 0.02, sentence_gap_s: float = 0.25):
+    """A transcript from prose, timed the way speech actually is.
+
+    The two gaps are the point. Words inside a phrase run together -- on the
+    real episode the median gap between two ordinary words is 0ms -- while a
+    full stop is followed by a real breath, median 220ms. A fixture with one
+    uniform gap has no quiet place in it to cut, so it cannot tell a correct
+    widening from a broken one. This one can.
+    """
     from .conftest import build_transcript
 
     spec, t = [], 1.0
     for word in text.split():
         spec.append((word, t, t + word_s))
-        t += word_s + gap_s
+        ends = word.rstrip("\"')]").endswith((".", "?", "!"))
+        t += word_s + (sentence_gap_s if ends else gap_s)
     return build_transcript(spec, words_per_segment=6)
 
 
@@ -290,15 +299,112 @@ def test_a_suggestion_survives_a_round_trip_through_json(tmp_path):
     assert EDL.load(path).cuts[0].proposed is True
 
 
-def test_merging_never_silently_stops_cutting_what_he_cut():
-    """A suggestion next to his own cut must not switch his cut off."""
+def test_a_suggestion_does_not_fuse_with_a_cut_he_has_already_made():
+    """They are different kinds of thing. Fusing them switched his cut off or
+    applied the suggestion, depending which came first."""
     from podcut.edl import Cut, merge_overlapping
 
     tx = speech(SENTENCES)
     sugg = Cut.new(5, 12, "ai", "tangent", enabled=False, proposed=True)
     mine = Cut.new(13, 18, "user", "other")
     merged = merge_overlapping([sugg, mine], tx)
-    assert len(merged) == 1
-    assert merged[0].enabled is True
-    # And it is no longer a question: half of it is already his decision.
-    assert merged[0].proposed is False
+    assert len(merged) == 2
+    by_source = {c.source: c for c in merged}
+    assert by_source["user"].enabled is True, "his cut still cuts"
+    assert by_source["ai"].proposed is True, "and it is still a question"
+
+
+def test_a_suggested_passage_containing_filler_cuts_stays_a_suggestion():
+    """The real episode, and the bug that only showed up there: every passage
+    the model proposed had filler cuts inside it, so merging applied both of
+    them unasked -- the one thing the pass exists not to do."""
+    from podcut.edl import Cut, merge_overlapping
+
+    tx = speech(SENTENCES)
+    filler = [Cut.new(i, i, "ai", "filler", "uh") for i in (6, 9, 14)]
+    sugg = Cut.new(5, 18, "ai", "digression", "an aside",
+                   enabled=False, proposed=True)
+    merged = merge_overlapping([sugg, *filler], tx)
+
+    passage = [c for c in merged if c.reason == "digression"]
+    assert len(passage) == 1
+    assert passage[0].proposed is True
+    assert passage[0].enabled is False, "it must not have cut itself"
+    assert sum(1 for c in merged if c.reason == "filler") == 3
+
+
+def test_accepting_a_suggestion_folds_in_the_filler_cuts_underneath_it():
+    from podcut.edl import Cut, EDL
+    from podcut.history import EditHistory
+
+    tx = speech(SENTENCES)
+    sugg = Cut.new(5, 18, "ai", "digression", "an aside",
+                   enabled=False, proposed=True)
+    h = EditHistory(EDL(cuts=[sugg, *[
+        Cut.new(i, i, "ai", "filler", "uh") for i in (6, 9, 14)
+    ]]))
+    h.set_enabled(sugg.id, True, tx)
+    assert len(h.edl.cuts) == 1, "one passage, not a passage plus three words"
+    assert h.edl.cuts[0].enabled is True
+    assert h.edl.cuts[0].proposed is False
+
+
+# ---------------------------------------------------------------------------
+# where a region's edges end up
+#
+# Widening to punctuation alone was wrong on the real episode: whisper stops
+# punctuating long conversational stretches, so 46% of it sits inside a
+# "sentence" of over 100 words, and a forty-word digression came back as a
+# 309-word cut that took the good material either side with it.
+
+
+def unpunctuated(n_words: int, pause_at: dict[int, float]):
+    """A run of speech with no punctuation at all, and pauses where told."""
+    from .conftest import build_transcript
+
+    spec, t = [], 1.0
+    for i in range(n_words):
+        spec.append((f"w{i + 1}", t, t + 0.4))
+        t += 0.4 + pause_at.get(i + 1, 0.0)
+    return build_transcript(spec, words_per_segment=6)
+
+
+def test_a_region_widens_to_a_pause_when_there_is_no_punctuation():
+    """The pause is the thing that matters. Punctuation was only ever a proxy
+    for it, and it is a proxy that disappears exactly where whisper gets
+    lazy."""
+    from podcut.transcript import widen_to_boundaries
+
+    tx = unpunctuated(60, {10: 0.5, 45: 0.5})
+    start, end = widen_to_boundaries(tx.words, 20, 30)
+    assert (start, end) == (10, 44)
+
+
+def test_widening_never_runs_past_its_budget():
+    """The 404-word stretch on the real episode has no full stop and no gap
+    over 0.3s in it. Without a cap a cut landing there swallows all of it."""
+    from podcut.transcript import WIDEN_BUDGET, widen_to_boundaries
+
+    tx = unpunctuated(400, {})
+    start, end = widen_to_boundaries(tx.words, 200, 230)
+    assert 200 - start <= WIDEN_BUDGET
+    assert end - 230 <= WIDEN_BUDGET
+
+
+def test_a_silent_edge_is_preferred_to_a_nearer_noisy_one():
+    from podcut.transcript import widen_to_boundaries
+
+    # A tiny gap two words out, a real breath eight words out.
+    tx = unpunctuated(60, {28: 0.03, 22: 0.4})
+    start, _ = widen_to_boundaries(tx.words, 30, 40)
+    assert start == 22
+
+
+def test_a_region_near_the_start_is_not_dragged_to_the_first_word():
+    """The file edge is a clean join, but it is not a better one than a
+    pause, and treating it as free pulled every early cut out to word one."""
+    from podcut.transcript import widen_to_boundaries
+
+    tx = unpunctuated(60, {6: 0.5})
+    start, _ = widen_to_boundaries(tx.words, 20, 30)
+    assert start == 6, "the pause, not the start of the episode"

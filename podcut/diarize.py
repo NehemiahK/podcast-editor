@@ -29,7 +29,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Sequence
 
-from .transcript import Segment, Transcript, Word, sentence_starts
+from .transcript import (
+    MIN_PAUSE_S,
+    Segment,
+    Transcript,
+    Word,
+    pauses,
+    sentence_starts,
+)
 
 ProgressFn = Callable[[float, str], None]
 
@@ -285,27 +292,11 @@ words, so one shared threshold of ten would switch settling off for half of
 them; but three words split two-and-one is genuinely no evidence.
 """
 
-MIN_PAUSE_S = 0.2
-"""A gap this long counts as a boundary, the same as a full stop does."""
-
-
-def pauses(words: Sequence[Word], least: float = MIN_PAUSE_S) -> set[int]:
-    """Indices preceded by an audible gap.
-
-    A change of voice across a real silence is corroborated by the audio, so
-    `_settle` must not be allowed to absorb it however short it is. Treating
-    the gap as a boundary is what keeps it: there is then no sentence
-    containing it for the absorbing to happen inside of.
-
-    Most word-to-word gaps here are exactly zero -- whisper hands out
-    contiguous times within a phrase -- so this finds 502 of them in 11,001
-    words, against 348 full stops.
-    """
-    return {
-        i
-        for i in range(1, len(words))
-        if words[i].start - words[i - 1].end > least
-    }
+# A change of voice across a real silence is corroborated by the audio, so
+# `_settle` must not be allowed to absorb it however short the run is.
+# Treating the gap as a boundary is what keeps it: there is then no sentence
+# containing it for the absorbing to happen inside of. Same definition the
+# region widening uses, and for the same underlying reason.
 
 
 def _settle(
