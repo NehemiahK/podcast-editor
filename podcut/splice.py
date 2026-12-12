@@ -357,3 +357,130 @@ def assemble_montage(
         return empty
     pieces.append(gap)
     return np.concatenate(pieces)
+
+
+# ---------------------------------------------------------------------------
+# A timeline: several recordings, in order
+# ---------------------------------------------------------------------------
+#
+# Everything above renders spans of ONE file. An intro or an ad break means
+# the output is drawn from several, so the two kinds of join stop being the
+# same thing:
+#
+#   * inside one recording, a join is a splice we are trying to HIDE -- the
+#     crossfade above borrows its bridge from the material being removed,
+#     which is why it is inaudible.
+#   * between two recordings there is no shared material to borrow, and the
+#     join is not meant to be hidden anyway: an ad starting is supposed to
+#     sound like an ad starting. It gets a short fade so it does not click.
+#
+# A timeline with no inserts is one run of one file, so it takes the path
+# above unchanged and renders sample for sample as it always did. That is
+# deliberate: adding this cannot change an edit somebody already signed off.
+
+SOURCE_FADE_S = 0.03
+
+
+class _EdgeFader:
+    """Fades the first and last moments of a run, and applies its gain.
+
+    Holds back the final `n_out` frames so there is something left to fade
+    out when the run ends -- a fade cannot be applied to audio already
+    written. `flush()` releases them.
+    """
+
+    def __init__(self, sink, n_in: int = 0, n_out: int = 0, gain: float = 1.0):
+        self.sink, self.n_in, self.n_out, self.gain = sink, n_in, n_out, gain
+        self._seen = 0
+        self._held: list[np.ndarray] = []
+        self._held_frames = 0
+
+    def write(self, samples: np.ndarray) -> None:
+        if len(samples) == 0:
+            return
+        if self.gain != 1.0:
+            samples = samples * self.gain
+        if self._seen < self.n_in:
+            samples = samples.copy()
+            take = min(len(samples), self.n_in - self._seen)
+            ramp = np.sqrt(
+                (np.arange(self._seen, self._seen + take, dtype=np.float32) + 0.5)
+                / self.n_in
+            )
+            samples[:take] = samples[:take] * _shape(ramp, samples[:take])
+        self._seen += len(samples)
+
+        if self.n_out <= 0:
+            self.sink.write(samples.astype(np.float32, copy=False))
+            return
+        # Keep the tail back; write everything beyond it.
+        self._held.append(samples)
+        self._held_frames += len(samples)
+        while self._held_frames - len(self._held[0]) >= self.n_out:
+            out = self._held.pop(0)
+            self._held_frames -= len(out)
+            self.sink.write(out.astype(np.float32, copy=False))
+
+    def flush(self) -> None:
+        if not self._held:
+            return
+        tail = np.concatenate(self._held) if len(self._held) > 1 else self._held[0]
+        self._held, self._held_frames = [], 0
+        n = min(self.n_out, len(tail))
+        if n > 0:
+            tail = tail.copy()
+            ramp = np.sqrt(
+                (np.arange(n, 0, -1, dtype=np.float32) - 0.5) / n
+            )
+            tail[-n:] = tail[-n:] * _shape(ramp, tail[-n:])
+        self.sink.write(tail.astype(np.float32, copy=False))
+
+
+def render_timeline(
+    clips,
+    sink,
+    cfg: SpliceConfig,
+    *,
+    sample_rate: int,
+    channels: int,
+    chunk_frames: int = CHUNK_FRAMES,
+    progress: Callable[[float], None] | None = None,
+) -> int:
+    """Render a list of `timeline.Clip` into `sink`. Returns frames written."""
+    from .timeline import runs
+
+    groups = runs(list(clips))
+    if not groups:
+        return 0
+
+    total = sum(c.length for g in groups for c in g) or 1.0
+    fade = max(0, int(round(SOURCE_FADE_S * sample_rate)))
+    done = 0.0
+    written = 0
+
+    for i, group in enumerate(groups):
+        regions = [Interval(c.start, c.end) for c in group]
+        gain = 10.0 ** (group[0].gain_db / 20.0) if group[0].gain_db else 1.0
+        fader = _EdgeFader(
+            sink,
+            n_in=fade if i > 0 else 0,
+            n_out=fade if i + 1 < len(groups) else 0,
+            gain=gain,
+        )
+        span = sum(r.end - r.start for r in regions)
+
+        def report(frac: float, _done=done, _span=span) -> None:
+            if progress:
+                progress(min(1.0, (_done + _span * frac) / total))
+
+        written += render_stream(
+            group[0].path, fader, regions, cfg,
+            sample_rate=sample_rate, channels=channels,
+            chunk_frames=chunk_frames, progress=report if progress else None,
+        )
+        fader.flush()
+        done += span
+
+    if progress:
+        progress(1.0)
+    return written

@@ -473,3 +473,72 @@ header button { white-space: nowrap; flex: none; }
   font-size: inherit;
 }
 #voices:hover:not(:disabled) { background: var(--bg); border-color: var(--line); }
+
+/* ---------- the editor view: the episode as clips on a timeline ---------- */
+
+#views { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+#views button {
+  border: 0; border-radius: 0; background: transparent; font-size: 13px;
+  padding: 5px 11px; color: var(--ink-soft);
+}
+#views button + button { border-left: 1px solid var(--line); }
+#views button.on { background: var(--accent); color: #fff; }
+
+#editor { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+#editor.hidden { display: none; }
+
+.tlbar {
+  display: flex; align-items: center; gap: 9px; flex: none;
+  padding: 10px 16px; border-bottom: 1px solid var(--line);
+}
+.tlbar .spacer { flex: 1; }
+#tlsel { font-size: 13px; color: var(--ink-soft); font-variant-numeric: tabular-nums; }
+
+#tlscroll { flex: 1; overflow-x: auto; overflow-y: hidden; min-height: 0; }
+#tlinner {
+  position: relative; height: 100%; min-height: 150px; touch-action: none;
+  cursor: crosshair;
+}
+#tlcanvas { position: absolute; top: 0; display: block; }
+#tlclips { position: absolute; inset: 0; pointer-events: none; }
+
+/* A piece of added audio. Deliberately a different colour from the episode:
+   it is not the recording, and it should never be mistaken for it. */
+/* Outlined, not filled: the canvas has already drawn this clip's own
+   waveform underneath, and a solid block would hide the one thing worth
+   looking at. The tint is faint enough to read through. */
+.tlclip {
+  position: absolute; top: 18px; bottom: 24px; pointer-events: auto;
+  background: color-mix(in srgb, var(--sugg-bg) 45%, transparent);
+  border: 1.5px solid var(--sugg);
+  border-radius: 5px; cursor: grab; overflow: hidden;
+  display: flex; align-items: flex-start;
+}
+.tlclip.picked { box-shadow: 0 0 0 2px var(--accent); }
+.tlclip:active { cursor: grabbing; }
+.tllabel {
+  flex: 1; font-size: 11px; color: #fff; background: var(--sugg);
+  padding: 2px 7px; margin: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  pointer-events: none; font-weight: 590;
+}
+.tlgrip { width: 9px; align-self: stretch; z-index: 1; cursor: ew-resize; background: var(--sugg); opacity: .35; }
+.tlgrip:hover { opacity: .8; }
+
+#tlband {
+  position: absolute; top: 14px; bottom: 20px; background: var(--cut);
+  opacity: .22; pointer-events: none; border-radius: 3px;
+}
+#tlband.hidden { display: none; }
+#tlhead { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--accent); pointer-events: none; }
+
+#tlfoot {
+  flex: none; min-height: 42px; display: flex; align-items: center;
+  padding: 6px 16px; border-top: 1px solid var(--line); font-size: 13px;
+}
+.tlrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.tlrow .tlname { margin-right: 2px; }
+.tlrow button { font-size: 12px; padding: 4px 9px; border-radius: 6px; }
+.tlrow label { font-size: 12px; color: var(--ink-soft); display: flex; align-items: center; gap: 6px; }
+.tlrow input[type=range] { width: 110px; }
+.tldb { font-size: 12px; color: var(--ink-soft); font-variant-numeric: tabular-nums; min-width: 44px; }

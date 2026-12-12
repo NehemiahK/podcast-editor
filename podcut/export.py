@@ -167,9 +167,15 @@ def export_stream(
     target_lufs: float = -16.0,
     true_peak: float = -1.5,
     lra: float = 11.0,
+    clips=None,
     progress: Callable[[float], None] | None = None,
 ) -> int:
     """Render the edit straight into the deliverables. Returns frames written.
+
+    `clips` is a `timeline.Clip` list, for an episode with audio added to it;
+    the source and regions are then carried by the clips themselves. Without
+    it this renders spans of `src_path`, which is what an episode nobody has
+    added anything to still does, byte for byte.
 
     No temporary file: the render is piped into ffmpeg, which writes every
     output in `out_paths` from that one pass. This also makes the chain
@@ -188,6 +194,12 @@ def export_stream(
         path.parent.mkdir(parents=True, exist_ok=True)
 
     def render_into(sink, report=None) -> int:
+        if clips is not None:
+            from .splice import render_timeline
+            return render_timeline(
+                clips, sink, splice_cfg,
+                sample_rate=sample_rate, channels=channels, progress=report,
+            )
         return render_stream(
             src_path, sink, regions, splice_cfg,
             sample_rate=sample_rate, channels=channels, progress=report,

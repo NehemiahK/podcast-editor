@@ -1004,3 +1004,158 @@ def test_a_nonsense_speaker_count_is_refused_before_anything_runs(client):
     # And the same answer through the relabel route, which shares the check.
     assert client.post("/api/projects/ep/relabel",
                        json={"n_speakers": 11}).status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# the timeline: cutting by time, and putting audio into the episode
+
+
+def a_jingle(tmp_path, name="jingle.wav", seconds=3.0):
+    from podcut.audio import write_wav
+
+    tone = (np.sin(2 * np.pi * 880 * np.arange(int(SR * seconds)) / SR) * 0.3)
+    path = tmp_path / name
+    write_wav(tone.astype(np.float32), SR, path)
+    return path
+
+
+def test_cutting_a_span_of_time_removes_exactly_that_span(client, workspace):
+    before = client.get("/api/projects/ep/plan").json()
+    out = client.post("/api/projects/ep/cuts/time",
+                      json={"start": 0.30, "end": 0.70}).json()
+    assert out["edited_seconds"] < before["edited_seconds"]
+
+    # It is an ordinary cut underneath, with the times he drew kept exactly.
+    mine = [c for c in out["cuts"] if c["source"] == "user"]
+    assert len(mine) == 1
+    assert mine[0]["start_at"] == pytest.approx(0.30)
+    assert mine[0]["end_at"] == pytest.approx(0.70)
+    # A removal begins exactly where he started drawing and covers all of
+    # what he drew. It may run PAST it, because the silence on the far side
+    # was already being tightened and the two spans touch, so they merge --
+    # the union of "what he asked for" and "what was going anyway".
+    covering = [r for r in out["removals"]
+                if r["start"] <= 0.30 + 1e-6 and r["end"] >= 0.70 - 1e-6]
+    assert covering, out["removals"]
+    assert covering[0]["start"] == pytest.approx(0.30)
+
+
+def test_a_time_cut_can_be_undone_like_any_other(client):
+    before = client.get("/api/projects/ep/plan").json()["edited_seconds"]
+    client.post("/api/projects/ep/cuts/time", json={"start": 0.3, "end": 0.7})
+    after = client.post("/api/projects/ep/undo").json()
+    assert after["edited_seconds"] == pytest.approx(before)
+
+
+def test_a_backwards_or_empty_time_cut_is_refused(client):
+    assert client.post("/api/projects/ep/cuts/time",
+                       json={"start": 0.5, "end": 0.5}).status_code == 400
+    assert client.post("/api/projects/ep/cuts/time",
+                       json={"start": "soon", "end": 1.0}).status_code == 400
+    assert client.post("/api/projects/ep/cuts/time", json={}).status_code == 400
+
+
+def test_audio_can_be_put_into_the_episode(client, workspace, tmp_path):
+    src = a_jingle(tmp_path)
+    media = client.post("/api/projects/ep/media", json={"path": str(src)}).json()
+    assert media["file"].endswith(".wav")
+    assert media["duration"] == pytest.approx(3.0, abs=0.1)
+
+    plan = client.get("/api/projects/ep/plan").json()
+    out = client.post("/api/projects/ep/inserts",
+                      json={"file": media["file"], "before_word_id": 4,
+                            "label": "Ad break"}).json()
+    assert len(out["inserts"]) == 1
+    assert out["inserts"][0]["label"] == "Ad break"
+    # The episode is longer by what was added, and the cuts are untouched.
+    assert out["added_seconds"] == pytest.approx(3.0, abs=0.1)
+    assert out["final_seconds"] == pytest.approx(out["edited_seconds"] + out["added_seconds"])
+    assert out["edited_seconds"] == pytest.approx(plan["edited_seconds"])
+
+    # And it shows up on the timeline, between the episode's own clips.
+    tline = client.get("/api/projects/ep/timeline").json()
+    kinds = [c["kind"] for c in tline["clips"]]
+    assert "insert" in kinds
+    assert kinds[0] == "episode" and kinds[-1] == "episode"
+
+
+def test_the_added_file_is_copied_in_and_made_read_only(client, workspace, tmp_path):
+    """The episode's folder is the whole episode, and nothing writes to a
+    recording -- an added one included."""
+    src = a_jingle(tmp_path)
+    got = client.post("/api/projects/ep/media", json={"path": str(src)}).json()
+    copied = workspace / "ep" / "media" / got["file"]
+    assert copied.is_file()
+    assert copied.stat().st_mode & 0o222 == 0, "should not be writable"
+    # Deleting the original it was copied from changes nothing.
+    src.unlink()
+    assert client.get("/api/projects/ep/timeline").status_code == 200
+
+
+def test_added_audio_can_be_moved_trimmed_renamed_and_taken_out(client, tmp_path):
+    src = a_jingle(tmp_path)
+    media = client.post("/api/projects/ep/media", json={"path": str(src)}).json()
+    out = client.post("/api/projects/ep/inserts",
+                      json={"file": media["file"], "before_word_id": 4}).json()
+    ins = out["inserts"][0]["id"]
+
+    moved = client.post(f"/api/projects/ep/inserts/{ins}",
+                        json={"before_word_id": 7}).json()
+    assert moved["inserts"][0]["before_word_id"] == 7
+
+    trimmed = client.post(f"/api/projects/ep/inserts/{ins}",
+                          json={"start_at": 0.5, "end_at": 2.0}).json()
+    assert trimmed["added_seconds"] == pytest.approx(1.5, abs=0.01)
+
+    named = client.post(f"/api/projects/ep/inserts/{ins}",
+                        json={"label": "Sponsor"}).json()
+    assert named["inserts"][0]["label"] == "Sponsor"
+
+    quiet = client.post(f"/api/projects/ep/inserts/{ins}",
+                        json={"gain_db": -6}).json()
+    assert quiet["inserts"][0]["gain_db"] == pytest.approx(-6)
+
+    gone = client.delete(f"/api/projects/ep/inserts/{ins}").json()
+    assert gone["inserts"] == []
+    assert gone["added_seconds"] == 0.0
+
+
+def test_nonsense_changes_to_added_audio_are_refused(client, tmp_path):
+    src = a_jingle(tmp_path)
+    media = client.post("/api/projects/ep/media", json={"path": str(src)}).json()
+    out = client.post("/api/projects/ep/inserts",
+                      json={"file": media["file"], "before_word_id": 4}).json()
+    ins = out["inserts"][0]["id"]
+    url = f"/api/projects/ep/inserts/{ins}"
+
+    assert client.post(url, json={"start_at": 2.0, "end_at": 1.0}).status_code == 400
+    assert client.post(url, json={"end_at": 99.0}).status_code == 400
+    assert client.post(url, json={"gain_db": 40}).status_code == 400
+    assert client.post(url, json={"before_word_id": 9999}).status_code == 400
+    assert client.post(url, json={}).status_code == 400
+    assert client.post("/api/projects/ep/inserts/nope", json={"label": "x"}).status_code == 404
+
+
+def test_audio_that_is_not_in_the_episodes_media_folder_is_refused(client):
+    """The file name comes off the wire, so it is checked by where it lands."""
+    for bad in ("../../etc/passwd", "../original.wav", "/etc/passwd"):
+        res = client.post("/api/projects/ep/inserts",
+                          json={"file": bad, "before_word_id": 4})
+        assert res.status_code == 404, bad
+        assert client.get(f"/api/projects/ep/media/{bad}").status_code in (404, 400)
+
+
+def test_a_file_that_is_not_audio_is_refused(client, tmp_path):
+    note = tmp_path / "notes.txt"
+    note.write_text("not audio")
+    assert client.post("/api/projects/ep/media",
+                       json={"path": str(note)}).status_code == 400
+    assert client.post("/api/projects/ep/media",
+                       json={"path": str(tmp_path / "nope.wav")}).status_code == 404
+
+
+def test_the_waveform_can_be_asked_for_any_span(client):
+    w = client.get("/api/projects/ep/waveform?start=0&end=1&n=50").json()
+    assert len(w["levels"]) == 50
+    assert all(0.0 <= v <= 1.0 for v in w["levels"])
+    assert w["duration"] > 0

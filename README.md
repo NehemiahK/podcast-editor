@@ -1469,6 +1469,87 @@ sounds: he is not an audio engineer and "lands in speech" is the actual
 reason a join clicks. It is the panel telling him what is wrong in the words
 he would use himself.
 
+## 8f. The editor view, and audio that is not the recording
+
+Everything until now treats the output as **the original file, minus some
+spans**. `plan_removals` says which spans; `render_stream` plays the rest.
+That is the whole story for an episode nobody has added anything to, and it
+is why the original can be read-only and the edit can be a list of word ids.
+
+An intro or an ad break ends that. The output is no longer a subset of one
+recording, it is a sequence drawn from several, and no amount of transcript
+editing produces one: there are no words to select.
+
+### What actually changed
+
+`podcut/timeline.py` is the new middle: transcript + cuts + inserts in, a
+list of `Clip` out, each clip a run of one file. `render_timeline` plays a
+clip list; `render_stream` is untouched underneath it and still does all the
+real work.
+
+The join between two clips of the same recording is a **splice we are hiding**
+— the crossfade in section 6 borrows its bridge from the material being
+removed, which is why it is inaudible. The join between two different
+recordings has no shared material to borrow and is not meant to be hidden
+anyway: an ad starting is supposed to sound like an ad starting. It gets a
+30 ms fade so it does not click.
+
+**The property that had to hold, and is tested first:** an episode with no
+inserts renders *sample for sample* as it did before. One run, one file, the
+old path, `_EdgeFader` a pass-through. That is not tidiness — it is a promise
+to edits somebody already listened to and approved.
+
+### An insert is anchored to a word, not to a time
+
+An ad placed "at 12:04" is in the wrong place the moment anything before it
+is cut, and nothing on screen would say so. Anchored in front of a word it
+stays between the same two things somebody said, however much moves around
+it. Where it lands in the finished episode is a **result**, never an input.
+
+That is also what makes the two views agree: dragging a block on the
+timeline snaps it to the word it will sit in front of, so the transcript and
+the timeline are describing one edit rather than two.
+
+### Cutting by time is still a cut by words
+
+A span drawn on the timeline becomes an ordinary `Cut` over the words it
+touches, with the exact times kept as `start_at` / `end_at` — the hand-placed
+edges from section 8e, which already mean "use this, do not pad it or snap
+it". So merging, the review screen, undo and both AI passes keep working on
+one kind of cut. A second kind that only the renderer understood would have
+had to be special-cased in all of them.
+
+A span lying entirely in silence touches no words; then the nearest word
+carries it, because something has to own a cut.
+
+### Two times, and never confusing them
+
+The timeline is laid out in **finished** time — what you would hear — while a
+cut is a span of the **original** recording. They agree until the first cut
+and never again. Every conversion goes through `toSource` / `finishedIn`,
+which read the clip list rather than recomputing, so there is one answer and
+it is the renderer's.
+
+Two places where getting this wrong looked like a bug and was not:
+
+* Selecting 2.0 s of finished audio can span 2.5 s of the recording, because
+  part of it was already cut. The episode still gets exactly 2.0 s shorter,
+  so that is the number reported. The first version said "cut 2.5s" and read
+  as an error.
+* Dragging a block right by 9 s does not move it 9 s: it leaves the place it
+  was, and everything after that place slides back by its length. The block
+  now previews in the layout it is about to create, so what you see while
+  dragging is where it lands. Measured jump on drop: zero.
+
+### Why the editor is a separate view
+
+`app.css` still opens with the rule it opened with: nothing that looks like a
+mixer. The transcript is still the default and still what his dad uses. The
+editor is the other handle on the same edit, for the two jobs words cannot
+do — cutting by ear, and putting audio in — and both views write to the same
+EDL through the same history, so an edit made in one is undone in the other.
+There is one edit, shown two ways.
+
 ## 9. When something goes wrong
 
 ### The window

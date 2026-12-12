@@ -315,6 +315,8 @@ def plan(session: Session, settings: Settings) -> dict:
         return {
             "cuts": [c.to_dict() for c in history.edl.cuts],
             "removals": [], "joins": [], "skipped": [],
+            "inserts": [i.to_dict() for i in history.edl.inserts],
+            "added_seconds": 0.0, "final_seconds": 0.0,
             "n_proposed": sum(1 for c in history.edl.cuts if c.proposed),
             "original_seconds": 0.0, "edited_seconds": 0.0,
             "can_undo": history.can_undo, "can_redo": history.can_redo,
@@ -349,6 +351,14 @@ def plan(session: Session, settings: Settings) -> dict:
         ],
         "original_seconds": tr.duration,
         "edited_seconds": out_len,
+        # What is added, and what the episode actually comes to once it is.
+        # `edited_seconds` stays what the cuts alone leave, because every
+        # other number on the screen is measured against it.
+        "inserts": [i.to_dict() for i in history.edl.inserts],
+        "added_seconds": sum(i.length for i in history.edl.inserts if i.enabled),
+        "final_seconds": out_len + sum(
+            i.length for i in history.edl.inserts if i.enabled
+        ),
         # Suggestions still waiting for an answer. They remove nothing, so
         # they are nowhere in the numbers above -- which is the point.
         "n_proposed": sum(1 for c in history.edl.cuts if c.proposed),
@@ -905,6 +915,252 @@ def create_app(
     def get_audio(name: str, request: Request) -> Response:
         session = store.session(name)
         return ranged_file(session.project.original_path, request)
+
+    # -- the timeline: the episode, plus whatever has been added to it ----
+
+    def media_path(session, file: str) -> Path:
+        """Resolve a media file name, refusing anything that leaves the folder.
+
+        The name comes off the wire, so it is checked by where it lands, not
+        by what it looks like: resolve it and require the media folder to be
+        its parent.
+        """
+        folder = session.project.media_dir
+        candidate = (folder / file).resolve()
+        if candidate.parent != folder.resolve() or not candidate.is_file():
+            raise HTTPException(404, f"no audio called {file!r}")
+        return candidate
+
+    def timeline_of(session, settings_now):
+        from . import timeline as tl
+
+        if session.transcript is None:
+            raise HTTPException(409, "no transcript yet")
+        clips, skipped = tl.build(
+            session.transcript, session.history.edl, settings_now.splice,
+            session.envelope,
+            episode_path=session.project.original_path,
+            media_dir=session.project.media_dir,
+        )
+        return clips, skipped
+
+    @app.get("/api/projects/{name}/timeline")
+    def get_timeline(name: str) -> dict:
+        """The finished episode, clip by clip, for the editor view."""
+        session = store.session(name)
+        from . import timeline as tl
+
+        clips, skipped = timeline_of(session, settings())
+        return {
+            "clips": [c.to_dict() for c in clips],
+            "length": tl.total_length(clips),
+            "original_seconds": session.transcript.duration,
+            "inserts": [i.to_dict() for i in session.history.edl.inserts],
+            "skipped": [{"cut_id": c.id, "reason": why} for c, why in skipped],
+        }
+
+    @app.get("/api/projects/{name}/waveform")
+    def get_waveform(name: str, start: float = 0.0, end: float = 0.0,
+                     n: int = 1200, file: str = "") -> dict:
+        """Loudness across a span, for drawing. `file` picks an added clip."""
+        session = store.session(name)
+        if file:
+            path = media_path(session, file)
+            from .envelope import Envelope
+            from .audio import probe
+
+            info = probe(path)
+            env = Envelope.from_file(path, info.sample_rate, info.channels)
+            whole = info.duration
+        else:
+            if session.envelope is None:
+                raise HTTPException(409, "no envelope yet")
+            env, whole = session.envelope, session.transcript.duration
+
+        lo = max(0.0, start)
+        hi = whole if end <= lo else min(end, whole)
+        return {"start": lo, "end": hi, "duration": whole,
+                "levels": env.levels_between(lo, hi, n)}
+
+    @app.get("/api/projects/{name}/media/{file}")
+    def get_media(name: str, file: str, request: Request) -> Response:
+        session = store.session(name)
+        return ranged_file(media_path(session, file), request)
+
+    @app.post("/api/projects/{name}/media")
+    def add_media(name: str, payload: dict) -> dict:
+        """Copy an audio file into the episode, ready to be put somewhere."""
+        session = store.session(name)
+        raw = (payload or {}).get("path", "")
+        if not isinstance(raw, str) or not raw.strip():
+            raise HTTPException(400, "give the path of an audio file")
+        src = Path(raw).expanduser()
+        if not src.is_file():
+            raise HTTPException(404, f"no file at {raw}")
+        if src.suffix.lower() not in AUDIO_SUFFIXES:
+            raise HTTPException(400, f"{src.suffix} is not an audio file this can read")
+        return media_info(session, session.project.add_media(src,
+                                                             payload.get("name") or None))
+
+    @app.post("/api/projects/{name}/media/upload")
+    async def upload_media(name: str, file: UploadFile = File(...)) -> dict:
+        session = store.session(name)
+        suffix = Path(file.filename or "audio").suffix.lower()
+        if suffix not in AUDIO_SUFFIXES:
+            raise HTTPException(400, f"{suffix or 'that'} is not an audio file this can read")
+        session.project.media_dir.mkdir(parents=True, exist_ok=True)
+        # Landed in a temporary file first, so a failed upload never leaves a
+        # half-written clip in the episode for somebody to put on air.
+        tmp = session.project.media_dir / f".incoming-{uuid.uuid4().hex[:8]}{suffix}"
+        try:
+            with tmp.open("wb") as out:
+                shutil.copyfileobj(file.file, out)
+            got = session.project.add_media(tmp, Path(file.filename or "audio").stem)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return media_info(session, got)
+
+    def media_info(session, path: Path) -> dict:
+        from .audio import probe
+
+        try:
+            info = probe(path)
+            duration = info.duration
+        except Exception:
+            duration = 0.0
+        return {"file": path.name, "duration": duration}
+
+    # -- audio put into the episode ---------------------------------------
+
+    @app.post("/api/projects/{name}/inserts")
+    def add_insert(name: str, payload: dict) -> dict:
+        """Put a piece of audio into the episode, in front of a word."""
+        session = store.session(name)
+        if session.transcript is None:
+            raise HTTPException(409, "transcribe it first")
+        body = payload or {}
+        path = media_path(session, str(body.get("file", "")))
+
+        where = body.get("before_word_id", -1)
+        try:
+            before = int(where)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "before_word_id must be a word id, or -1 for the end")
+        if before >= 0 and not session.transcript.has_word(before):
+            raise HTTPException(400, f"there is no word {before} in this episode")
+
+        from .audio import probe
+        from .edl import Insert
+
+        try:
+            duration = probe(path).duration
+        except Exception as exc:
+            raise HTTPException(400, f"could not read that audio ({exc})")
+
+        ins = Insert.new(
+            file=path.name,
+            label=str(body.get("label") or path.stem.replace("_", " ")),
+            before_word_id=before,
+            duration=duration,
+        )
+        session.history.add_insert(ins, session.transcript)
+        session.save()
+        return plan(session, settings())
+
+    @app.post("/api/projects/{name}/inserts/{insert_id}")
+    def change_insert(name: str, insert_id: str, payload: dict | None = None) -> dict:
+        """Move it, trim it, rename it, change its level, or switch it off."""
+        session = store.session(name)
+        if session.transcript is None:
+            raise HTTPException(409, "transcribe it first")
+        body = payload or {}
+        found = next(
+            (i for i in session.history.edl.inserts if i.id == insert_id), None
+        )
+        if found is None:
+            raise HTTPException(404, f"no added audio with id {insert_id!r}")
+
+        changes: dict = {}
+        what = []
+        if "before_word_id" in body:
+            try:
+                before = int(body["before_word_id"])
+            except (TypeError, ValueError):
+                raise HTTPException(400, "before_word_id must be a word id, or -1")
+            if before >= 0 and not session.transcript.has_word(before):
+                raise HTTPException(400, f"there is no word {before} in this episode")
+            changes["before_word_id"] = before
+            what.append("move")
+        for key in ("start_at", "end_at"):
+            if key in body:
+                value = body[key]
+                if value is None:
+                    changes[key] = None if key == "end_at" else 0.0
+                    continue
+                try:
+                    t = float(value)
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"{key} must be a number of seconds")
+                if t != t or t < 0 or (found.duration and t > found.duration + 0.001):
+                    raise HTTPException(400, f"{key} is outside that audio")
+                changes[key] = t
+                what.append("trim")
+        if "label" in body:
+            changes["label"] = str(body["label"])[:60]
+            what.append("rename")
+        if "gain_db" in body:
+            try:
+                gain = float(body["gain_db"])
+            except (TypeError, ValueError):
+                raise HTTPException(400, "gain_db must be a number")
+            if not -40.0 <= gain <= 12.0:
+                raise HTTPException(400, "gain_db must be between -40 and 12")
+            changes["gain_db"] = gain
+            what.append("level")
+        if "enabled" in body:
+            changes["enabled"] = bool(body["enabled"])
+            what.append("on" if changes["enabled"] else "off")
+        if not changes:
+            raise HTTPException(400, "nothing to change")
+
+        start = changes.get("start_at", found.start_at)
+        end = changes.get("end_at", found.end_at)
+        if end is not None and end <= start:
+            raise HTTPException(400, "it has to end after it starts")
+
+        label = f"{'/'.join(dict.fromkeys(what))} {found.label or 'audio'}"
+        session.history.update_insert(insert_id, label, **changes)
+        session.save()
+        return plan(session, settings())
+
+    @app.delete("/api/projects/{name}/inserts/{insert_id}")
+    def delete_insert(name: str, insert_id: str) -> dict:
+        """Take it out of the episode. The file itself stays in the folder."""
+        session = store.session(name)
+        if not session.history.remove_insert(insert_id):
+            raise HTTPException(404, f"no added audio with id {insert_id!r}")
+        session.save()
+        return plan(session, settings())
+
+    @app.post("/api/projects/{name}/cuts/time")
+    def cut_by_time(name: str, payload: dict) -> dict:
+        """Cut a span chosen on the timeline, not in the words."""
+        session = store.session(name)
+        if session.transcript is None:
+            raise HTTPException(409, "transcribe it first")
+        body = payload or {}
+        try:
+            start, end = float(body["start"]), float(body["end"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(400, "give start and end, in seconds")
+        if start != start or end != end:
+            raise HTTPException(400, "give start and end, in seconds")
+        try:
+            session.history.add_time_cut(start, end, session.transcript)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        session.save()
+        return plan(session, settings())
 
     @app.get("/api/projects/{name}/exports/{filename}")
     def get_export(
@@ -1463,6 +1719,19 @@ def create_app(
             _, regions, _ = plan_removals(
                 session.history.edl.cuts, session.transcript, s.splice, session.envelope
             )
+            # Only when something has actually been added. With no inserts
+            # the renderer takes the single-source path it always took and
+            # the output is unchanged, sample for sample.
+            clips = None
+            if any(i.enabled and i.length > 0 for i in session.history.edl.inserts):
+                from . import timeline as tl
+
+                clips, _skipped = tl.build(
+                    session.transcript, session.history.edl, s.splice,
+                    session.envelope,
+                    episode_path=session.project.original_path,
+                    media_dir=session.project.media_dir,
+                )
 
             # Rendered straight into the encoder: nothing is decoded into
             # memory, and nothing lands on disk but the files he asked for.
@@ -1477,7 +1746,7 @@ def create_app(
                 session.project.original_path, outputs, regions, s.splice,
                 sample_rate=sr, channels=info.channels,
                 mp3_bitrate_kbps=info.mp3_bitrate_kbps,
-                loudnorm=loudnorm, target_lufs=s.target_lufs,
+                loudnorm=loudnorm, target_lufs=s.target_lufs, clips=clips,
                 progress=lambda f: setattr(job, "progress", 0.05 + 0.9 * f),
             )
 

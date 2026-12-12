@@ -70,6 +70,41 @@ class Project:
     def speakers_path(self) -> Path:
         return self.root / "speakers.json"
 
+    @property
+    def media_dir(self) -> Path:
+        """Audio added to the episode: intros, ads, outros.
+
+        Kept inside the project, like the original, so the folder stays the
+        whole episode. An insert that pointed at a file somewhere else on the
+        disk would break the first time that file was moved or tidied away,
+        and the episode would be quietly missing a minute with nothing to
+        say why.
+        """
+        return self.root / "media"
+
+    def add_media(self, source: str | Path, name: str | None = None) -> Path:
+        """Copy an audio file in and make it read-only. Returns its path."""
+        import re
+        import shutil
+
+        src = Path(source).expanduser().resolve()
+        if not src.is_file():
+            raise FileNotFoundError(src)
+        self.media_dir.mkdir(parents=True, exist_ok=True)
+
+        stem = re.sub(r"[^A-Za-z0-9._-]", "_", (name or src.stem)).strip("._") or "audio"
+        suffix = src.suffix.lower()
+        target = self.media_dir / f"{stem}{suffix}"
+        n = 2
+        while target.exists():
+            target = self.media_dir / f"{stem}-{n}{suffix}"
+            n += 1
+        shutil.copy2(src, target)
+        # Read-only, the same promise the original recording gets. Nothing in
+        # this app ever writes to a recording; an added one is no different.
+        target.chmod(0o444)
+        return target
+
     # -- lifecycle -------------------------------------------------------
 
     @classmethod
