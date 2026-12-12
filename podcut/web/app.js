@@ -14,6 +14,12 @@ const el = {
   pop: $("pop"), banner: $("banner"), audio: $("audio"), detail: $("detail"),
   ask: $("ask"), instructions: $("instructions"), find: $("find"), askhint: $("askhint"),
   tidy: $("tidy"),
+  views: $("views"), vdoc: $("vdoc"), vedit: $("vedit"),
+  editor: $("editor"), tlScroll: $("tlscroll"), tlInner: $("tlinner"),
+  tlCanvas: $("tlcanvas"), tlClips: $("tlclips"), tlBand: $("tlband"),
+  tlHead: $("tlhead"), tlInfo: $("tlinfo"), tlSel: $("tlsel"),
+  tlAdd: $("tladd"), tlCut: $("tlcut"),
+  tlZin: $("tlzin"), tlZout: $("tlzout"), tlFit: $("tlfit"),
   trim: $("trim"), trimWhy: $("trimwhy"), trimClose: $("trimclose"),
   trimWords: $("trimwords"), trimWave: $("trimwave"), trimCanvas: $("trimcanvas"),
   trimBand: $("trimband"), trimA: $("trimA"), trimB: $("trimB"),
@@ -156,6 +162,10 @@ async function showHome() {
   stopAudio();
   S.name = null;
   for (const n of [el.bar, el.stage, el.transport, el.detail]) n.classList.add("hidden");
+  el.editor.classList.add("hidden");
+  TL.open = false;
+  TL.levels = null; TL.detail = null; TL.clips = []; TL.inserts = [];
+  TL.sel = null; TL.picked = null; TL.head = 0;
   el.home.classList.remove("hidden");
   hidePop();
 
@@ -398,6 +408,10 @@ async function openProject(name) {
   paintAsk();
   el.home.classList.add("hidden");
   for (const n of [el.bar, el.stage, el.transport]) n.classList.remove("hidden");
+  el.editor.classList.add("hidden");
+  el.vdoc.classList.add("on");
+  el.vedit.classList.remove("on");
+  TL.open = false;
 
   el.audio.src = `/api/projects/${encodeURIComponent(name)}/audio`;
   renderTranscript();
@@ -1050,6 +1064,7 @@ el.audio.addEventListener("timeupdate", () => {
 
   const total = S.plan ? S.plan.original_seconds : el.audio.duration || 1;
   el.head.style.left = (t / total) * 100 + "%";
+  if (TL.open) { TL.head = finishedNow(t); placeHead(); }
   el.clock.textContent = `${fmt(editedPositionOf(t))} / ${fmt(S.plan ? S.plan.edited_seconds : total)}`;
   highlight(t);
 });
@@ -1739,3 +1754,571 @@ el.trimAuto.onclick = async () => {
 
 el.trimClose.onclick = closeTrim;
 window.addEventListener("resize", () => { if (T.cut) drawTrim(); });
+
+// ======================================================================
+// The editor view: the finished episode as clips on a timeline
+// ======================================================================
+//
+// The transcript is the main view and stays his dad's default. This is the
+// other handle on the same edit, for the two jobs words cannot do:
+//
+//   * cutting by ear rather than by word -- a breath, a bump, a laugh that
+//     ran on, anything the transcript has no entry for;
+//   * putting audio IN. An intro or an ad break is not a word range, and no
+//     amount of transcript editing will produce one.
+//
+// Both views write to the same EDL through the same history, so an edit made
+// here is undone there and vice versa. There is one edit, shown two ways.
+//
+// The thing to keep straight is WHICH TIME anything is in. The timeline is
+// laid out in finished time -- what you would hear -- but a cut is a span of
+// the original recording, and the two only agree until the first cut. Every
+// conversion goes through `toSource` and `toFinished` below, which read the
+// clip list rather than guessing, so there is one answer and it is the
+// renderer's answer.
+
+const TL = {
+  clips: [], inserts: [], length: 0, original: 0,
+  pxPerSec: 20,
+  levels: null,              // whole-episode levels, for zoomed-out drawing
+  detail: null,              // {start, end, levels} for the visible window
+  sel: null,                 // {from, to} in finished time
+  picked: null,              // id of the insert clip being worked on
+  open: false,
+};
+
+const MIN_PPS = 0.3, MAX_PPS = 400;
+
+const tlX = (t) => t * TL.pxPerSec;
+const tlT = (x) => x / TL.pxPerSec;
+
+/** Finished time -> time in the original recording. Null inside an insert. */
+function toSource(t) {
+  for (const c of TL.clips) {
+    if (t >= c.at && t <= c.at + c.length) {
+      if (c.kind !== "episode") return null;
+      return c.start + (t - c.at);
+    }
+  }
+  return null;
+}
+
+/** The episode clip covering a finished time, if any. */
+function clipAt(t) {
+  return TL.clips.find((c) => t >= c.at && t <= c.at + c.length) || null;
+}
+
+async function loadTimeline() {
+  const t = await api(`${P()}/timeline`);
+  TL.clips = t.clips || [];
+  TL.inserts = t.inserts || [];
+  TL.length = t.length || 0;
+  TL.original = t.original_seconds || 0;
+  if (!TL.levels) {
+    // One coarse pass over the whole episode, enough for any zoomed-out
+    // view. Zooming in asks for detail, below.
+    try {
+      const w = await api(`${P()}/waveform?start=0&end=${TL.original}&n=3000`);
+      TL.levels = w.levels || [];
+    } catch { TL.levels = []; }
+  }
+  for (const ins of TL.inserts) {
+    if (ins.levels) continue;
+    try {
+      const w = await api(
+        `${P()}/waveform?file=${encodeURIComponent(ins.file)}&n=600`);
+      ins.levels = w.levels || [];
+    } catch { ins.levels = []; }
+  }
+}
+
+function fitTimeline() {
+  const width = el.tlScroll.clientWidth - 24;
+  TL.pxPerSec = Math.max(MIN_PPS, Math.min(MAX_PPS, width / (TL.length || 1)));
+  drawTimeline();
+}
+
+function zoomTimeline(factor) {
+  // Zoom about the middle of what is on screen, not about zero: zooming out
+  // and finding yourself somewhere else is the thing that makes a timeline
+  // feel slippery.
+  const middle = tlT(el.tlScroll.scrollLeft + el.tlScroll.clientWidth / 2);
+  TL.pxPerSec = Math.max(MIN_PPS, Math.min(MAX_PPS, TL.pxPerSec * factor));
+  drawTimeline();
+  el.tlScroll.scrollLeft = tlX(middle) - el.tlScroll.clientWidth / 2;
+}
+
+let waveWanted = 0;
+function wantDetail() {
+  // Ask for a closer look at the visible window only when the coarse pass
+  // is actually coarser than the screen. One request, debounced.
+  const seconds = tlT(el.tlScroll.clientWidth);
+  const have = (TL.levels || []).length / (TL.original || 1);   // points/second
+  if (!TL.original || have >= el.tlScroll.clientWidth / Math.max(seconds, 0.01)) {
+    TL.detail = null;
+    return;
+  }
+  const from = Math.max(0, tlT(el.tlScroll.scrollLeft) - seconds * 0.25);
+  const to = Math.min(TL.original, from + seconds * 1.5);
+  const mine = ++waveWanted;
+  clearTimeout(wantDetail.timer);
+  wantDetail.timer = setTimeout(async () => {
+    try {
+      const w = await api(
+        `${P()}/waveform?start=${from}&end=${to}&n=${Math.round(el.tlScroll.clientWidth)}`);
+      if (mine !== waveWanted) return;        // a later scroll won
+      TL.detail = { start: w.start, end: w.end, levels: w.levels || [] };
+      drawTimeline();
+    } catch { /* the coarse pass still draws */ }
+  }, 110);
+}
+
+/** Loudest point between two times in the ORIGINAL recording, 0..1.
+ *
+ * A span, not an instant. One pixel of a zoomed-out timeline covers many
+ * readings, and picking one of them at random -- which is what sampling the
+ * middle does -- draws a waveform made of whichever readings happened to
+ * land under a pixel. It looks like grass, it changes shape as you scroll,
+ * and it hides the quiet gaps that are the whole point of looking.
+ */
+function levelSpan(t0, t1) {
+  const d = TL.detail;
+  const [src, lo, hi] =
+    (d && d.levels.length && t0 >= d.start && t1 <= d.end)
+      ? [d.levels, d.start, d.end]
+      : [TL.levels || [], 0, TL.original || 1];
+  if (!src.length || hi <= lo) return 0;
+  const at = (t) => Math.min(src.length - 1, Math.max(0,
+    Math.round(((t - lo) / (hi - lo)) * (src.length - 1))));
+  let a = at(t0), b = at(t1);
+  if (b < a) [a, b] = [b, a];
+  let peak = 0;
+  for (let i = a; i <= b; i++) if (src[i] > peak) peak = src[i];
+  return peak;
+}
+
+function drawTimeline() {
+  if (!TL.open) return;
+  const width = Math.max(1, Math.round(tlX(TL.length)));
+  el.tlInner.style.width = width + "px";
+
+  // The canvas covers the visible window only. At 70 minutes and any useful
+  // zoom the whole thing is far wider than a canvas is allowed to be, so it
+  // is drawn where the eye is and moved as the view scrolls.
+  const view = el.tlScroll.clientWidth;
+  const left = el.tlScroll.scrollLeft;
+  const h = el.tlCanvas.parentElement.clientHeight || 150;
+  const dpr = window.devicePixelRatio || 1;
+  el.tlCanvas.style.left = left + "px";
+  el.tlCanvas.style.width = view + "px";
+  el.tlCanvas.style.height = h + "px";
+  el.tlCanvas.width = Math.max(1, Math.round(view * dpr));
+  el.tlCanvas.height = Math.max(1, Math.round(h * dpr));
+
+  const g = el.tlCanvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, view, h);
+
+  const css = getComputedStyle(document.body);
+  const ink = css.getPropertyValue("--ink-soft").trim();
+  const sugg = css.getPropertyValue("--sugg").trim();
+  const mid = h / 2;
+
+  const perPx = tlT(1);
+  for (let px = 0; px < view; px++) {
+    const t = tlT(left + px);
+    const clip = clipAt(t);
+    if (!clip) continue;
+    let level, colour;
+    if (clip.kind === "episode") {
+      const from = clip.start + (t - clip.at);
+      level = levelSpan(from, from + perPx);
+      colour = ink;
+    } else {
+      const ins = TL.inserts.find((i) => i.id === clip.insert_id);
+      const ls = (ins && ins.levels) || [];
+      const frac = clip.length ? (t - clip.at) / clip.length : 0;
+      level = ls.length ? ls[Math.min(ls.length - 1, Math.round(frac * (ls.length - 1)))] : 0.5;
+      colour = sugg;
+    }
+    const tall = Math.max(1, level * (h - 62));
+    g.fillStyle = colour;
+    g.globalAlpha = clip.kind === "episode" ? 0.5 : 0.75;
+    g.fillRect(px, mid - tall / 2, 1, tall);
+  }
+  g.globalAlpha = 1;
+
+  drawRuler(g, left, view, h, css);
+  layoutClips();
+  placeBand();
+  placeHead();
+}
+
+function drawRuler(g, left, view, h, css) {
+  // A tick every so-many seconds, picked so they never crowd: the point of
+  // the ruler is to say where you are, and a wall of numbers does not.
+  const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800];
+  const step = steps.find((sec) => tlX(sec) > 70) || 3600;
+  const g0 = Math.floor(tlT(left) / step) * step;
+  g.fillStyle = css.getPropertyValue("--ink-soft").trim();
+  g.globalAlpha = 0.55;
+  g.font = "10px ui-sans-serif, system-ui, sans-serif";
+  for (let t = g0; t <= tlT(left + view); t += step) {
+    const px = tlX(t) - left;
+    if (px < 0) continue;
+    g.fillRect(px, 0, 1, 7);
+    g.fillText(fmt(t), px + 3, 11);
+  }
+  g.globalAlpha = 1;
+}
+
+/** The blocks sitting on the timeline: one per piece of added audio. */
+function layoutClips() {
+  el.tlClips.innerHTML = "";
+  for (const clip of TL.clips) {
+    if (clip.kind === "episode") continue;
+    const ins = TL.inserts.find((i) => i.id === clip.insert_id) || {};
+    const box = document.createElement("div");
+    box.className = "tlclip" + (TL.picked === clip.insert_id ? " picked" : "");
+    box.style.left = tlX(clip.at) + "px";
+    box.style.width = Math.max(3, tlX(clip.length)) + "px";
+    box.dataset.id = clip.insert_id;
+    box.innerHTML =
+      `<span class="tlgrip l"></span><span class="tllabel"></span>` +
+      `<span class="tlgrip r"></span>`;
+    box.querySelector(".tllabel").textContent =
+      `${clip.label || "audio"} · ${fmt(clip.length)}`;
+    box.title = `${clip.label || "audio"} — drag to move, edges to trim`;
+    el.tlClips.appendChild(box);
+  }
+}
+
+function placeBand() {
+  if (!TL.sel) { el.tlBand.classList.add("hidden"); return; }
+  const { from, to } = TL.sel;
+  el.tlBand.classList.remove("hidden");
+  el.tlBand.style.left = tlX(Math.min(from, to)) + "px";
+  el.tlBand.style.width = Math.max(1, tlX(Math.abs(to - from))) + "px";
+}
+
+function placeHead() {
+  const t = S.playing ? (el.audio.currentTime || 0) : (TL.head || 0);
+  el.tlHead.style.left = tlX(finishedNow(t)) + "px";
+}
+
+/** The episode's own clips, timed as if one insert were not there.
+ *
+ * Needed while dragging that insert: the pointer is over a layout that still
+ * contains it, but it is about to leave the place it is in, and everything
+ * after that place slides back by its length. Without this the block follows
+ * the pointer and then lands somewhere else, which feels like a bug even
+ * though the final position is right.
+ */
+function layoutWithout(insertId) {
+  const out = [];
+  let at = 0;
+  for (const c of TL.clips) {
+    if (c.insert_id === insertId) continue;
+    out.push({ start: c.start, end: c.end, at, kind: c.kind, length: c.length });
+    at += c.length;
+  }
+  return out;
+}
+
+/** Where a time in the original recording lands in a given layout. */
+function finishedIn(layout, sourceTime) {
+  let last = 0;
+  for (const c of layout) {
+    if (c.kind !== "episode") continue;
+    if (sourceTime <= c.start) return c.at;
+    if (sourceTime <= c.end) return c.at + (sourceTime - c.start);
+    last = c.at + c.length;
+  }
+  return last;
+}
+
+/** Where the player is, in finished time. The player runs on the original
+    recording and skips removals, so its clock is in source time. */
+function finishedNow(sourceTime) {
+  for (const c of TL.clips) {
+    if (c.kind !== "episode") continue;
+    if (sourceTime >= c.start && sourceTime <= c.end) {
+      return c.at + (sourceTime - c.start);
+    }
+  }
+  return 0;
+}
+
+// ------------------------------------------------- working on the timeline
+
+/** The word a finished time belongs in front of, for anchoring an insert. */
+function wordNear(sourceTime) {
+  const words = (S.transcript && S.transcript.words) || [];
+  if (!words.length) return -1;
+  for (const w of words) if (w.start >= sourceTime) return w.id;
+  return -1;        // past the last word: the very end
+}
+
+function selectionInfo() {
+  if (!TL.sel) return null;
+  const from = Math.min(TL.sel.from, TL.sel.to);
+  const to = Math.max(TL.sel.from, TL.sel.to);
+  const a = toSource(from), b = toSource(to);
+  return (a === null || b === null || b <= a) ? null : { from, to, a, b };
+}
+
+function paintSelection() {
+  placeBand();
+  const sel = selectionInfo();
+  el.tlCut.disabled = !sel;
+  el.tlSel.textContent = sel
+    ? `${fmt(sel.from)}–${fmt(sel.to)} · ${(sel.to - sel.from).toFixed(1)}s selected`
+    : "";
+}
+
+// Drag on the waveform to select; drag a block to move it; its edges to trim.
+el.tlInner.addEventListener("pointerdown", (e) => {
+  const box = e.target.closest(".tlclip");
+  const rect = el.tlInner.getBoundingClientRect();
+  const at = (ev) => tlT(ev.clientX - rect.left);
+
+  if (box) {
+    e.preventDefault();
+    const id = box.dataset.id;
+    TL.picked = id;
+    const grip = e.target.closest(".tlgrip");
+    const clip = TL.clips.find((c) => c.insert_id === id);
+    const ins = TL.inserts.find((i) => i.id === id);
+    if (!clip || !ins) return;
+    const grabbed = at(e);
+    const without = layoutWithout(id);
+    let moved = false, last = null;
+
+    const move = (ev) => {
+      const d = at(ev) - grabbed;
+      if (Math.abs(d) > 0.02) moved = true;
+      if (grip) {
+        // Trimming: the edges move inside the added file.
+        const from = grip.classList.contains("l");
+        const a = from ? Math.max(0, (ins.start_at || 0) + d) : (ins.start_at || 0);
+        const b = from ? (ins.end_at ?? ins.duration)
+                       : Math.min(ins.duration, (ins.end_at ?? ins.duration) + d);
+        if (b - a < 0.05) return;
+        last = { start_at: a, end_at: b };
+        box.style.left = tlX(clip.at + (from ? d : 0)) + "px";
+        box.style.width = Math.max(3, tlX(Math.max(0.05, b - a))) + "px";
+      } else {
+        // Snap to the word it will actually be anchored to, and show the
+        // block where it will actually end up -- in the layout it is about
+        // to create, not the one it is leaving.
+        const over = toSource(Math.max(0, clip.at + d));
+        const wid = over === null ? -1 : wordNear(over);
+        const words = (S.transcript && S.transcript.words) || [];
+        const w = words.find((x) => x.id === wid);
+        const lands = w ? finishedIn(without, w.start)
+                        : (without.length ? without[without.length - 1].at
+                                            + without[without.length - 1].length : 0);
+        last = { before_word_id: wid };
+        box.style.left = tlX(lands) + "px";
+      }
+    };
+    const up = async (ev) => {
+      el.tlInner.removeEventListener("pointermove", move);
+      el.tlInner.removeEventListener("pointerup", up);
+      if (!moved || !last) { drawTimeline(); showInsert(id); return; }
+      try {
+        if (grip) {
+          await refreshPlan(post(`${P()}/inserts/${id}`,
+                                 { start_at: last.start_at, end_at: last.end_at }));
+        } else {
+          await refreshPlan(post(`${P()}/inserts/${id}`,
+                                 { before_word_id: last.before_word_id }));
+        }
+        await refreshTimeline();
+        showInsert(id);
+      } catch (err) { say(err.message); await refreshTimeline(); }
+    };
+    el.tlInner.setPointerCapture(e.pointerId);
+    el.tlInner.addEventListener("pointermove", move);
+    el.tlInner.addEventListener("pointerup", up);
+    return;
+  }
+
+  // Empty timeline: drag out a selection, or click to put the playhead.
+  e.preventDefault();
+  TL.picked = null;
+  const from = at(e);
+  TL.sel = { from, to: from };
+  let dragged = false;
+  const move = (ev) => {
+    TL.sel.to = Math.max(0, Math.min(TL.length, at(ev)));
+    if (Math.abs(TL.sel.to - from) > 0.05) dragged = true;
+    paintSelection();
+  };
+  const up = (ev) => {
+    el.tlInner.removeEventListener("pointermove", move);
+    el.tlInner.removeEventListener("pointerup", up);
+    if (!dragged) {
+      TL.sel = null;
+      TL.head = from;
+      const src = toSource(from);
+      // Seek, do not play: a click is "I want to be here", and a timeline
+      // that starts talking every time you touch it is exhausting.
+      if (src !== null) { stopAudio(); el.audio.currentTime = Math.max(0, src); }
+      paintSelection();
+      drawTimeline();
+      return;
+    }
+    paintSelection();
+  };
+  el.tlInner.setPointerCapture(e.pointerId);
+  el.tlInner.addEventListener("pointermove", move);
+  el.tlInner.addEventListener("pointerup", up);
+  paintSelection();
+});
+
+el.tlCut.onclick = async () => {
+  const sel = selectionInfo();
+  if (!sel) return;
+  try {
+    applyPlan(await post(`${P()}/cuts/time`, { start: sel.a, end: sel.b }));
+    TL.sel = null;
+    await refreshTimeline();
+    // What he selected, which is what the episode actually got shorter by.
+    // The span in the original recording can be longer -- part of it may
+    // already have been cut -- and quoting that number reads as a mistake.
+    say(`Cut ${(sel.to - sel.from).toFixed(1)}s.`, true);
+  } catch (e) { say(e.message); }
+};
+
+/** The panel for one piece of added audio. */
+function showInsert(id) {
+  const ins = TL.inserts.find((i) => i.id === id);
+  if (!ins) { el.tlInfo.textContent = ""; return; }
+  el.tlInfo.innerHTML = "";
+  const row = document.createElement("span");
+  row.className = "tlrow";
+  row.innerHTML =
+    `<strong class="tlname"></strong>` +
+    `<button data-act="play">▶ Hear it</button>` +
+    `<button data-act="rename">Rename</button>` +
+    `<label>Level <input type="range" min="-20" max="6" step="1"></label>` +
+    `<span class="tldb"></span>` +
+    `<button data-act="remove">Take it out</button>`;
+  row.querySelector(".tlname").textContent = ins.label || ins.file;
+  const slider = row.querySelector("input");
+  slider.value = String(Math.round(ins.gain_db || 0));
+  row.querySelector(".tldb").textContent = `${slider.value} dB`;
+  slider.oninput = () => { row.querySelector(".tldb").textContent = `${slider.value} dB`; };
+  slider.onchange = async () => {
+    try {
+      await refreshPlan(post(`${P()}/inserts/${id}`, { gain_db: Number(slider.value) }));
+      await refreshTimeline();
+    } catch (e) { say(e.message); }
+  };
+  row.onclick = async (e) => {
+    const act = e.target.dataset && e.target.dataset.act;
+    if (!act) return;
+    if (act === "play") {
+      el.audio.pause();
+      const sound = new Audio(
+        `${P()}/media/${encodeURIComponent(ins.file)}#t=${ins.start_at || 0}`);
+      sound.play().catch(() => say("Could not play that."));
+      return;
+    }
+    if (act === "rename") {
+      modal("Rename this audio", "What should it be called on the timeline?",
+        [{ label: "Save", primary: true, onClick: async () => {
+             const name = el.ovInput.value.trim();
+             modalClose();
+             if (!name) return;
+             try {
+               await refreshPlan(post(`${P()}/inserts/${id}`, { label: name }));
+               await refreshTimeline();
+               showInsert(id);
+             } catch (err) { say(err.message); }
+           } },
+         { label: "Cancel", onClick: modalClose }],
+        { ask: true, value: ins.label || "" });
+      return;
+    }
+    if (act === "remove") {
+      modal(`Take out “${ins.label || ins.file}”?`,
+        "It comes off the timeline. The audio file stays in the episode's " +
+        "folder, so you can put it back.",
+        [{ label: "Cancel", onClick: modalClose },
+         { label: "Take it out", primary: true, onClick: async () => {
+             modalClose();
+             try {
+               applyPlan(await del(`${P()}/inserts/${id}`));
+               TL.picked = null;
+               await refreshTimeline();
+               el.tlInfo.textContent = "";
+             } catch (err) { say(err.message); }
+           } }]);
+    }
+  };
+  el.tlInfo.appendChild(row);
+}
+
+el.tlAdd.onclick = () => {
+  const picker = document.createElement("input");
+  picker.type = "file";
+  picker.accept = "audio/*";
+  picker.onchange = async () => {
+    const file = picker.files && picker.files[0];
+    if (!file) return;
+    modal("Adding the audio", file.name);
+    modalProgress(0.3);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const got = await api(`${P()}/media/upload`, { method: "POST", body: form });
+      modalProgress(0.7);
+      // It goes in where the playhead is, which is where he was listening.
+      const src = toSource(TL.head || 0);
+      applyPlan(await post(`${P()}/inserts`, {
+        file: got.file,
+        before_word_id: src === null ? -1 : wordNear(src),
+      }));
+      modalClose();
+      await refreshTimeline();
+      say(`Added “${got.file}”. Drag it on the timeline to move it.`, true);
+    } catch (e) { modalClose(); say(e.message); }
+  };
+  picker.click();
+};
+
+el.tlZin.onclick = () => zoomTimeline(1.6);
+el.tlZout.onclick = () => zoomTimeline(1 / 1.6);
+el.tlFit.onclick = fitTimeline;
+el.tlScroll.addEventListener("scroll", () => { drawTimeline(); wantDetail(); });
+window.addEventListener("resize", () => { if (TL.open) drawTimeline(); });
+
+async function refreshTimeline() {
+  if (!TL.open) return;
+  await loadTimeline();
+  drawTimeline();
+  paintSelection();
+}
+
+// ---------------------------------------------------------- the view switch
+
+async function showView(which) {
+  const editing = which === "editor";
+  TL.open = editing;
+  el.vdoc.classList.toggle("on", !editing);
+  el.vedit.classList.toggle("on", editing);
+  el.editor.classList.toggle("hidden", !editing);
+  el.stage.classList.toggle("hidden", editing);
+  if (!editing) return;
+  try {
+    await loadTimeline();
+    if (!TL.pxPerSec || TL.pxPerSec === 20) fitTimeline();
+    else drawTimeline();
+    wantDetail();
+  } catch (e) { say(e.message); }
+}
+
+el.vdoc.onclick = () => showView("doc");
+el.vedit.onclick = () => showView("editor");

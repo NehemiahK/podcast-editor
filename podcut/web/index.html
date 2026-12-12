@@ -40,6 +40,12 @@
   <button id="back" class="plain" title="All episodes">&larr;</button>
   <span id="title"></span>
   <span id="lengths"></span>
+  <!-- Two ways to look at the same edit. The transcript is the one his dad
+       uses and stays the default; the editor is for when the words are not
+       the right handle for the job. -->
+  <span id="views">
+    <button id="vdoc" class="on">Transcript</button><button id="vedit">Editor</button>
+  </span>
   <span class="spacer"></span>
   <button id="undo" title="Undo (&#8984;Z)">Undo</button>
   <button id="redo" class="hidden" title="Redo (&#8984;&#8679;Z)">Redo</button>
@@ -73,6 +79,30 @@
     <div id="doc"></div>
   </div>
 </main>
+
+<!-- ============ the editor view ============ -->
+<section id="editor" class="hidden" aria-label="Timeline editor">
+  <div class="tlbar">
+    <button id="tladd" class="primary">+ Add audio&hellip;</button>
+    <button id="tlcut" disabled>Cut selection</button>
+    <span id="tlsel"></span>
+    <span class="spacer"></span>
+    <button id="tlzout" title="Zoom out">&minus;</button>
+    <button id="tlzin" title="Zoom in">+</button>
+    <button id="tlfit">Fit</button>
+  </div>
+  <div id="tlscroll">
+    <div id="tlinner">
+      <canvas id="tlcanvas"></canvas>
+      <div id="tlclips"></div>
+      <div id="tlband" class="hidden"></div>
+      <div id="tlhead"></div>
+    </div>
+  </div>
+  <div id="tlfoot">
+    <span id="tlinfo"></span>
+  </div>
+</section>
 
 <div id="pop"></div>
 

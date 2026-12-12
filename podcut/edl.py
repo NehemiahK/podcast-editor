@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Literal
 
@@ -182,9 +182,82 @@ class Rejection:
         return {"code": self.code, "detail": self.detail, "cut": self.cut}
 
 
+@dataclass(frozen=True)
+class Insert:
+    """A piece of audio put into the episode: an intro, an ad, an outro.
+
+    Anchored to a word, not to a time. An ad placed "at 12:04" is in the
+    wrong place the moment anything before it is cut, and nothing on screen
+    would say so. Anchored in front of a word it stays where it was put --
+    between two things somebody actually said -- however much moves around
+    it. The timeline shows the time; the anchor is the word.
+
+    `file` is a bare name inside the project's media folder, never a path.
+    The audio it names is copied in and made read-only on the way, the same
+    promise the original recording gets: nothing here is ever written to.
+    """
+
+    id: str
+    file: str
+    label: str
+    #: Goes in front of this word. -1 means the very end of the episode.
+    before_word_id: int
+    duration: float = 0.0
+    #: Trim within the inserted file. None means "to the end of it".
+    start_at: float = 0.0
+    end_at: float | None = None
+    gain_db: float = 0.0
+    enabled: bool = True
+
+    @staticmethod
+    def new(file: str, label: str, before_word_id: int,
+            duration: float = 0.0, **kw) -> "Insert":
+        return Insert(id=uuid.uuid4().hex[:12], file=file, label=label,
+                      before_word_id=before_word_id, duration=duration, **kw)
+
+    @property
+    def trim_start(self) -> float:
+        return max(0.0, self.start_at)
+
+    @property
+    def trim_end(self) -> float:
+        end = self.duration if self.end_at is None else self.end_at
+        return max(self.trim_start, min(end, self.duration) if self.duration else end)
+
+    @property
+    def length(self) -> float:
+        """How much time this adds to the episode."""
+        return max(0.0, self.trim_end - self.trim_start)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "file": self.file, "label": self.label,
+            "before_word_id": self.before_word_id, "duration": self.duration,
+            "start_at": self.start_at, "end_at": self.end_at,
+            "gain_db": self.gain_db, "enabled": self.enabled,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Insert":
+        return cls(
+            id=str(d.get("id") or uuid.uuid4().hex[:12]),
+            file=str(d.get("file", "")),
+            label=str(d.get("label", "")),
+            before_word_id=int(d.get("before_word_id", -1)),
+            duration=float(d.get("duration") or 0.0),
+            start_at=_as_time(d.get("start_at")) or 0.0,
+            end_at=_as_time(d.get("end_at")),
+            gain_db=float(d.get("gain_db") or 0.0),
+            enabled=bool(d.get("enabled", True)),
+        )
+
+
 @dataclass
 class EDL:
     cuts: list[Cut]
+    #: Audio added to the episode, in the order it was added. An EDL written
+    #: before inserts existed simply has none, which is why this defaults.
+    inserts: list[Insert] = field(default_factory=list)
 
     @property
     def enabled(self) -> list[Cut]:
@@ -202,11 +275,17 @@ class EDL:
         return False
 
     def to_dict(self) -> dict:
-        return {"cuts": [c.to_dict() for c in self.cuts]}
+        return {
+            "cuts": [c.to_dict() for c in self.cuts],
+            "inserts": [i.to_dict() for i in self.inserts],
+        }
 
     @classmethod
     def from_dict(cls, d: dict) -> "EDL":
-        return cls(cuts=[Cut.from_dict(c) for c in d.get("cuts", [])])
+        return cls(
+            cuts=[Cut.from_dict(c) for c in d.get("cuts", [])],
+            inserts=[Insert.from_dict(i) for i in d.get("inserts", [])],
+        )
 
     def save(self, path: str | Path) -> None:
         Path(path).write_text(

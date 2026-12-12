@@ -130,6 +130,27 @@ and offline.
 
 ---
 
+## Adding an intro or an ad
+
+Open an episode and click **Editor** at the top. You get the episode drawn
+as sound rather than words.
+
+**To add audio**, click **+ Add audio…** and choose a file. It drops in
+wherever the line is, as a block you can see. Drag the block to move it;
+drag its edges to use only part of it. The panel underneath lets you rename
+it, make it quieter or louder, hear it, or take it out again.
+
+**To cut by ear**, drag across the picture of the sound and click **Cut
+selection**. Useful for a cough, a bump, or a laugh that ran on — anything
+with no words to select.
+
+**+ and − zoom**; **Fit** shows the whole episode.
+
+Everything here is the same edit as the transcript, so ⌘Z undoes it and the
+transcript updates to match. Click **Transcript** to go back.
+
+---
+
 ## Saving the finished episode
 
 Click **Save edited file…**. It writes a new MP3 into the episode's own

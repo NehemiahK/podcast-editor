@@ -109,6 +109,99 @@ class EditHistory:
         self.do(label, mutate)
         return new
 
+    def add_time_cut(self, start: float, end: float, transcript: Transcript) -> Cut:
+        """Cut a span of time, chosen on the timeline rather than in the words.
+
+        A cut is still a range of words underneath, because everything that
+        reads an EDL -- merging, the review screen, the AI passes -- is built
+        on word ids, and a second kind of cut that only the renderer
+        understood would have to be special-cased in all of them.
+
+        So the words the span touches carry it, and the exact times he drew
+        are kept as hand-placed edges, which already mean "use this, do not
+        pad it or snap it". The span he selected is the span that goes, to
+        the millisecond, and the rest of the app sees an ordinary cut.
+        """
+        from .edl import merge_overlapping
+
+        if end < start:
+            start, end = end, start
+        start = max(0.0, min(start, transcript.duration))
+        end = max(0.0, min(end, transcript.duration))
+        if end - start <= 0:
+            raise ValueError("that selection has no length")
+        if not transcript.words:
+            raise ValueError("there are no words to hang a cut on")
+
+        # The words the span touches. A span lying entirely in silence
+        # touches none, and then the nearest word carries it: something has
+        # to own the cut, and an anchor beside the gap is the least wrong.
+        touched = [i for i, w in enumerate(transcript.words)
+                   if w.end > start and w.start < end]
+        if not touched:
+            after = [i for i, w in enumerate(transcript.words) if w.start >= end]
+            touched = [after[0] if after else len(transcript.words) - 1]
+        a, b = touched[0], touched[-1]
+        first = transcript.word_at_position(a).id
+        last = transcript.word_at_position(b).id
+
+        new = Cut.new(first, last, "user", "other", "removed by hand",
+                      start_at=start, end_at=end)
+        # Named by what it covers, not by how long it is. The span he drew on
+        # the timeline can be longer than what he actually removes, because
+        # some of it may already have been cut, and an undo step promising
+        # "2.5s" that gives back 2.0s is just wrong.
+        text = transcript.text_between(first, last)
+        label = f"cut {text[:28]!r}" if text else "cut a span"
+
+        def mutate(edl: EDL) -> None:
+            kept = [c for c in edl.cuts if c.id != new.id]
+            edl.cuts = merge_overlapping([*kept, new], transcript)
+
+        self.do(label, mutate)
+        return new
+
+    def add_insert(self, insert, transcript: Transcript):
+        """Put a piece of audio into the episode."""
+        def mutate(edl: EDL) -> None:
+            edl.inserts = [*edl.inserts, insert]
+
+        self.do(f"add {insert.label or 'audio'}", mutate)
+        return insert
+
+    def update_insert(self, insert_id: str, step: str, **changes):
+        """Move, trim, rename, silence or switch off a piece of added audio.
+
+        `step` names the undo step, and is deliberately not called `label`:
+        an insert has a label of its own, and renaming one would then collide
+        with naming the step that renamed it.
+        """
+        from dataclasses import replace as _replace
+
+        found = next((i for i in self.edl.inserts if i.id == insert_id), None)
+        if found is None:
+            return None
+
+        def mutate(edl: EDL) -> None:
+            edl.inserts = [
+                _replace(i, **changes) if i.id == insert_id else i
+                for i in edl.inserts
+            ]
+
+        self.do(step, mutate)
+        return next(i for i in self.edl.inserts if i.id == insert_id)
+
+    def remove_insert(self, insert_id: str) -> bool:
+        found = next((i for i in self.edl.inserts if i.id == insert_id), None)
+        if found is None:
+            return False
+
+        def mutate(edl: EDL) -> None:
+            edl.inserts = [i for i in edl.inserts if i.id != insert_id]
+
+        self.do(f"remove {found.label or 'audio'}", mutate)
+        return True
+
     def set_enabled(self, cut_id: str, enabled: bool, transcript: Transcript) -> bool:
         found = next((c for c in self.edl.cuts if c.id == cut_id), None)
         if found is None:
